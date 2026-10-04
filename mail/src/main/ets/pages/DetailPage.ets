@@ -115,7 +115,10 @@ export struct DetailPageContent {
     this.detailError = ''
     this.detailLoading = !this.email.detailLoaded
     this.loadMailContent()
-    if (!this.detailLoading) { return }
+    if (!this.detailLoading) {
+      await this.syncOpenedRead(generation)
+      return
+    }
     const target: MailItem = this.email.copy()
     try {
       const detail: MailItem = await MailService.loadDetail(target)
@@ -124,6 +127,8 @@ export struct DetailPageContent {
       this.isStarred = detail.starred
       this.emailList = this.emailList.map((item: MailItem) => item.id === detail.id ? detail.copy() : item)
       this.loadMailContent()
+      this.detailLoading = false
+      await this.syncOpenedRead(generation)
     } catch (err) {
       if (generation === this.detailGeneration && this.isOriginalSession()) {
         this.detailError = err instanceof ApiException ? err.message :
@@ -131,6 +136,28 @@ export struct DetailPageContent {
       }
     } finally {
       if (generation === this.detailGeneration && this.isOriginalSession()) { this.detailLoading = false }
+    }
+  }
+
+  private async syncOpenedRead(generation: number): Promise<void> {
+    if (generation !== this.detailGeneration || !this.isOriginalSession()) { return }
+    const target: MailItem = this.email.copy()
+    try {
+      const detail: MailItem = await MailService.markOpenedRead(target)
+      if (generation !== this.detailGeneration || !this.isOriginalSession() || this.email.id !== target.id) { return }
+      // Merge only read state so a concurrent star action does not get overwritten.
+      const current: MailItem = this.email.copy()
+      current.unread = detail.unread
+      this.email = current
+      this.emailList = this.emailList.map((item: MailItem) => {
+        const updated: MailItem = item.copy()
+        if (updated.id === target.id) { updated.unread = detail.unread }
+        return updated
+      })
+    } catch (err) {
+      if (generation === this.detailGeneration && this.isOriginalSession()) {
+        this.showToast(this.getUIContext().getHostContext()!.resourceManager.getStringSync($r('app.string.mail_mark_read_failed').id))
+      }
     }
   }
 
@@ -447,14 +474,34 @@ export struct DetailPageContent {
     this.pathStack.pushPathByName('ComposePage', params)
   }
 
-  private forwardEmail(): void {
-    if (this.pathStack === null || !this.requireCompleteDetail()) {
+  private async forwardEmail(): Promise<void> {
+    if (this.actionInFlight || this.pathStack === null || !this.requireCompleteDetail()) {
       return
     }
-    const prefix: string = this.email.subject.indexOf('Fwd:') === 0 ? '' : 'Fwd: '
-    const params: ComposeParams = new ComposeParams('', '', '', prefix + this.email.subject, this.email.body, 'forward', this.email.id)
-    this.setComposeOrigin(params)
-    this.pathStack.pushPathByName('ComposePage', params)
+    const generation: number = this.detailGeneration
+    this.actionInFlight = true
+    try {
+      if (this.email.attList.length > 0) {
+        const answer = await this.toast.showDialog({
+          title: $r('app.string.mail_forward_attachments_title'),
+          message: $r('app.string.mail_forward_attachments_message'),
+          buttons: [
+            { text: $r('app.string.common_cancel'), color: $r('app.color.text_secondary') },
+            { text: $r('app.string.mail_forward_body_only'), color: $r('app.color.primary') }
+          ]
+        })
+        if (answer.index !== 1) { return }
+      }
+      if (generation !== this.detailGeneration || !this.requireCompleteDetail()) { return }
+      const prefix: string = this.email.subject.indexOf('Fwd:') === 0 ? '' : 'Fwd: '
+      const params: ComposeParams = new ComposeParams('', '', '', prefix + this.email.subject, this.email.body, 'forward', this.email.id)
+      this.setComposeOrigin(params)
+      this.pathStack.pushPathByName('ComposePage', params)
+    } catch (err) {
+      if (this.isOriginalSession()) { this.showRequestError(err) }
+    } finally {
+      this.actionInFlight = false
+    }
   }
 
   private showToast(message: string): void {

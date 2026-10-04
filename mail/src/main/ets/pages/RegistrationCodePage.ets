@@ -5,6 +5,8 @@ import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
 import Constants from '../common/Constants'
 import { AdminResult, AdminRole, AdminService, RegistrationCode } from '../common/AdminService'
 import { EmptyState } from '../components/EmptyState'
+import { AdminRequestGate, AdminRequestScope, AdminRequestTicket } from '../common/AdminRequestScope'
+import { RequestScope } from '../common/RequestScope'
 
 @Component
 export struct RegistrationCodePage {
@@ -12,18 +14,40 @@ export struct RegistrationCodePage {
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('registrationCodeRevision') @Watch('onCodeRevision') codeRevision: number = 0
   @StorageLink('adminRoleRevision') @Watch('onRoleRevision') roleRevision: number = 0
+  @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
   @State codeList: RegistrationCode[] = []
   @State roleList: AdminRole[] = []
   @State showGenerateDialog: boolean = false
   @State generateCount: string = '1'
+  @State expiryDays: string = '30'
+  @State isGenerating: boolean = false
   @State selectedRoleId: string = 'user'
   @State deleteCodeId: number = 0
   @State deleteCodeValue: string = ''
   private toast: PromptAction = this.getUIContext().getPromptAction()
+  private requestGate: AdminRequestGate = new AdminRequestGate()
+  private visible: boolean = false
 
   aboutToAppear(): void {
+    this.visible = true
     AdminService.initialize()
     this.refreshData()
+  }
+
+  aboutToDisappear(): void {
+    this.visible = false
+    this.requestGate.cancel()
+  }
+
+  private onSessionChanged(): void {
+    this.requestGate.cancel()
+    this.codeList = []
+    this.roleList = []
+    this.showGenerateDialog = false
+    this.closeDeleteDialog()
+    if (this.visible) {
+      this.refreshData()
+    }
   }
 
   private onCodeRevision(): void {
@@ -56,6 +80,7 @@ export struct RegistrationCodePage {
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
                 Button('批量生成', { type: ButtonType.Capsule, stateEffect: true })
+                  .enabled(!this.isGenerating && this.roleList.length > 0)
                   .height(40)
                   .fontSize(Constants.FONT_SIZE_SMALL)
                   .fontColor($r('sys.color.icon_on_primary'))
@@ -181,11 +206,12 @@ export struct RegistrationCodePage {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('每次可生成 1 到 20 个注册码。')
+        Text($r('app.string.admin_code_generate_hint'))
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
         TextInput({ placeholder: '数量', text: this.generateCount })
+          .enabled(!this.isGenerating)
           .type(InputType.Number)
           .height(46)
           .fontColor($r('app.color.text_primary'))
@@ -195,6 +221,18 @@ export struct RegistrationCodePage {
           .borderRadius(Constants.RADIUS_SMALL)
           .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
           .onChange((value: string) => { this.generateCount = value })
+        Text($r('app.string.admin_code_expiry_days'))
+          .fontSize(Constants.FONT_SIZE_SMALL)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+        TextInput({ placeholder: $r('app.string.admin_code_expiry_hint'), text: this.expiryDays })
+          .type(InputType.Number)
+          .enabled(!this.isGenerating)
+          .height(46)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.background'))
+          .borderRadius(Constants.RADIUS_SMALL)
+          .onChange((value: string) => { this.expiryDays = value })
         Text('注册后角色')
           .fontSize(Constants.FONT_SIZE_SUBTITLE)
           .fontWeight(FontWeight.Medium)
@@ -203,6 +241,7 @@ export struct RegistrationCodePage {
         Flex({ wrap: FlexWrap.Wrap }) {
           ForEach(this.roleList, (role: AdminRole) => {
             Button(role.name, { type: ButtonType.Normal, stateEffect: true })
+              .enabled(!this.isGenerating)
               .height(34)
               .fontSize(Constants.FONT_SIZE_SMALL)
               .fontColor(this.selectedRoleId === role.id ? $r('sys.color.icon_on_primary') : $r('app.color.text_secondary'))
@@ -219,7 +258,9 @@ export struct RegistrationCodePage {
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
             .onClick(() => { this.closeGenerateDialog() })
+            .enabled(!this.isGenerating)
           Button('生成', { type: ButtonType.Normal, stateEffect: true })
+            .enabled(!this.isGenerating)
             .layoutWeight(1)
             .height(44)
             .fontColor($r('sys.color.icon_on_primary'))
@@ -286,16 +327,31 @@ export struct RegistrationCodePage {
   }
 
   private async refreshData(): Promise<void> {
+    if (!this.visible || this.authRole !== 'admin') {
+      return
+    }
+    const ticket: AdminRequestTicket = this.requestGate.start()
     try {
-      this.codeList = await AdminService.getRegistrationCodes()
-      this.roleList = await AdminService.getRoles()
+      const codes: RegistrationCode[] = await AdminService.getRegistrationCodes()
+      if (!this.requestGate.isCurrent(ticket)) {
+        return
+      }
+      const roles: AdminRole[] = await AdminService.getRoles()
+      if (!this.requestGate.isCurrent(ticket)) {
+        return
+      }
+      this.codeList = codes
+      this.roleList = roles
     } catch (err) {
-      this.showToast('加载注册码数据失败')
+      if (this.requestGate.isCurrent(ticket)) {
+        this.showToast('加载注册码数据失败')
+      }
     }
   }
 
   private openGenerateDialog(): void {
     this.generateCount = '1'
+    this.expiryDays = '30'
     this.selectedRoleId = this.getDefaultRoleId()
     this.showGenerateDialog = true
   }
@@ -305,19 +361,30 @@ export struct RegistrationCodePage {
   }
 
   private async generateCodes(): Promise<void> {
+    if (this.isGenerating) {
+      return
+    }
     const count: number = Number(this.generateCount)
-    if (count !== Math.floor(count)) {
+    if (!Number.isInteger(count) || count < 1 || count > 20) {
       this.showToast('请输入正确的生成数量')
       return
     }
-    const result: AdminResult = await AdminService.generateRegistrationCodes(count, this.selectedRoleId)
-    if (!result.success) {
-      this.showToast(result.message)
-      return
+    const scope: RequestScope = AdminRequestScope.capture()
+    this.isGenerating = true
+    try {
+      const result: AdminResult = await AdminService.generateRegistrationCodes(count, this.selectedRoleId, Number(this.expiryDays))
+      if (!this.visible || !AdminRequestScope.isCurrent(scope)) {
+        return
+      }
+      // Also refresh after an uncertain response: the last POST may already have succeeded.
+      this.closeGenerateDialog()
+      await this.refreshData()
+      if (AdminRequestScope.isCurrent(scope)) {
+        this.showToast(result.success ? '注册码已生成' : result.message)
+      }
+    } finally {
+      this.isGenerating = false
     }
-    this.closeGenerateDialog()
-    await this.refreshData()
-    this.showToast('注册码已生成')
   }
 
   private openDeleteDialog(code: RegistrationCode): void {
@@ -356,12 +423,12 @@ export struct RegistrationCodePage {
         return this.roleList[i].id
       }
     }
-    return 'user'
+    return this.roleList.length > 0 ? this.roleList[0].id : ''
   }
 
   private showToast(message: string): void {
     try {
-      this.toast.openToast({ message: message, duration: 1500 })
+      this.toast.openToast({ message: message, duration: 3500 })
     } catch (err) {
       console.error('openToast failed')
     }

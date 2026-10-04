@@ -26,18 +26,31 @@ function harness(options = {}) {
   let platformToken = ''
   const calls = []
   const events = []
+  const faults = { secureSave: false, secureRemove: false, preferenceFlush: '' }
   let state = new Map()
   const preferences = { getPreferencesSync: (_context, { name }) => {
     if (!preferencesByName.has(name)) preferencesByName.set(name, new Map())
     const content = preferencesByName.get(name)
     return { getSync: (key, fallback) => content.has(key) ? content.get(key) : fallback,
       putSync: (key, value) => content.set(key, value), deleteSync: key => content.delete(key),
-      clearSync: () => content.clear(), flushSync: () => {} }
+      clearSync: () => content.clear(), flushSync: () => {
+        if (faults.preferenceFlush === name) throw Error('injected preference failure')
+      } }
   } }
   const secure = { getInstanceToken: id => tokens.get(id) || '',
-    saveInstanceToken: (id, token) => tokens.set(id, token), removeInstanceToken: id => tokens.delete(id),
-    getPlatformToken: () => platformToken, savePlatformToken: token => { platformToken = token },
-    removePlatformToken: () => { platformToken = '' } }
+    saveInstanceToken: (id, token) => {
+      if (faults.secureSave) throw Error('injected asset save failure')
+      tokens.set(id, token)
+    }, removeInstanceToken: id => {
+      if (faults.secureRemove) throw Error('injected asset remove failure')
+      tokens.delete(id)
+    }, getPlatformToken: () => platformToken, savePlatformToken: token => {
+      if (faults.secureSave) throw Error('injected asset save failure')
+      platformToken = token
+    }, removePlatformToken: () => {
+      if (faults.secureRemove) throw Error('injected asset remove failure')
+      platformToken = ''
+    } }
   const defaultRequest = call => {
     if (call.url === controlBase + '/api/platform/auth/huawei-anchor') return reply(bootstrap())
     if (call.url.endsWith('/my/loginUserInfo')) return reply({
@@ -92,6 +105,8 @@ function harness(options = {}) {
     const { SessionService } = load('common', 'SessionService')
     const { PlatformSessionService } = load('common', 'PlatformSessionService')
     load('common', 'RequestScope')
+    load('common', 'DateTimeUtils')
+    load('common', 'DiagnosticStore')
     load('common', 'HttpClient')
     load('common', 'ExternalHttpClient')
     const { AuthApi } = load('api', 'AuthApi')
@@ -103,7 +118,7 @@ function harness(options = {}) {
     return { models, registry: InstanceRegistry, session: SessionService, platform: PlatformSessionService,
       login: LoginInstanceService, instances: InstanceService, auth: AuthService, authApi: AuthApi }
   }
-  const h = { ...boot(), calls, events, tokens, preferencesByName, get state() { return state },
+  const h = { ...boot(), calls, events, tokens, faults, preferencesByName, get state() { return state },
     restart: () => Object.assign(h, boot()) }
   h.saveMailbox = (id = 'external', token = 'external-mailbox-token') => {
     const isAnchor = id === h.registry.getDefaultInstanceId()
@@ -118,6 +133,67 @@ function harness(options = {}) {
   }
   return h
 }
+
+test('secure token write failure cannot activate new mailbox metadata with an old credential', () => {
+  const h = harness(); h.signInExternal(); h.faults.secureSave = true
+  assert.throws(() => h.session.saveSession('new-token', 'other@external.example', 'admin', 'Admin', 99))
+  assert.equal(h.tokens.get('external'), 'external-mailbox-token')
+  assert.equal(h.session.getToken(), '')
+  assert.equal(h.registry.find('external').localEmail, 'owner@external.example')
+  h.faults.secureSave = false; h.restart()
+  assert.equal(h.session.getToken(), '')
+  assert.equal(h.session.getInstanceToken('external'), '')
+})
+
+test('registry persistence failure after a successful token write quarantines that mailbox across restart', () => {
+  const h = harness(); h.signInExternal(); h.faults.preferenceFlush = 'cloud_mail_instances'
+  assert.throws(() => h.session.saveSession('new-token', 'other@external.example', 'admin', 'Admin', 99))
+  assert.equal(h.session.getToken(), '')
+  assert.equal(h.session.getInstanceToken('external'), '')
+  h.faults.preferenceFlush = ''; h.restart()
+  assert.equal(h.session.getToken(), '')
+})
+
+test('inactive mailbox token failure does not overwrite its original identity', () => {
+  const h = harness(); h.signInExternal(); h.saveMailbox('second', 'old-second')
+  h.faults.secureSave = true
+  const changed = new h.models.MailInstance('second', 'Second', externalBase, 'external.example', 'other@external.example')
+  assert.throws(() => h.session.saveInstanceSession(changed, 'new-second'))
+  assert.equal(h.registry.find('second').localEmail, 'owner@external.example')
+  assert.equal(h.session.getInstanceToken('second'), '')
+  assert.equal(h.session.getToken(), 'external-mailbox-token')
+})
+
+test('failed asset removal is reported and retained credentials cannot resurrect after logout', () => {
+  const h = harness(); h.signInExternal(); h.faults.secureRemove = true
+  assert.throws(() => h.auth.logout())
+  assert.equal(h.session.getToken(), '')
+  assert.equal(h.platform.getToken(), '')
+  assert.equal(h.tokens.get('external'), 'external-mailbox-token')
+  h.faults.secureRemove = false; h.restart()
+  assert.equal(h.session.getToken(), '')
+  assert.equal(h.platform.getToken(), '')
+  assert.equal(h.session.switchInstance('external'), false)
+})
+
+test('platform token save failure never commits a different Huawei identity', () => {
+  const h = harness(); h.signInExternal(); h.faults.secureSave = true
+  assert.throws(() => h.platform.save(bootstrap({ token: 'new-platform', user: { ...user, huaweiUserId: 'other-owner' } })))
+  assert.equal(h.platform.getToken(), '')
+  assert.notEqual(h.platform.getHuaweiUserId(), 'other-owner')
+  h.faults.secureSave = false; h.restart()
+  assert.equal(h.platform.getToken(), '')
+})
+
+test('successful reauthorization recovers a quarantined mailbox with verified new credentials', () => {
+  const h = harness(); h.signInExternal(); h.faults.secureSave = true
+  assert.throws(() => h.session.saveSession('new-token', 'other@external.example', 'user', 'Member', 99))
+  h.faults.secureSave = false
+  h.session.saveSession('verified-new-token', 'other@external.example', 'user', 'Member', 99)
+  h.restart()
+  assert.equal(h.session.getToken(), 'verified-new-token')
+  assert.equal(h.state.get('authEmail'), 'other@external.example')
+})
 
 test('rejecting an empty-token instance switch changes no storage, editor, cache or active mailbox', () => {
   const h = harness(); h.signInExternal()

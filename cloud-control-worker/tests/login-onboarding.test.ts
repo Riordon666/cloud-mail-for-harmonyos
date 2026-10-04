@@ -26,6 +26,7 @@ function fixture() {
   const sql = new DatabaseSync(':memory:')
   sql.exec(readFileSync(new URL('../migrations/0001_platform_identity.sql', import.meta.url), 'utf8'))
   sql.exec(readFileSync(new URL('../migrations/0003_legacy_anchor_import_and_owner_guard.sql', import.meta.url), 'utf8'))
+  sql.exec(readFileSync(new URL('../migrations/0005_instance_lifecycle_and_import_lease.sql', import.meta.url), 'utf8'))
   sql.exec("INSERT INTO platform_user(platform_user_id,huawei_user_id,open_id) VALUES(1,'catalog-owner','owner-open')")
   sql.exec("INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES " +
     "('riordon-cloud-mail','Anchor','https://anchor.test/api','anchor.test',1)," +

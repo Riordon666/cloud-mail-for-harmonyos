@@ -3,7 +3,8 @@ import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { LengthMetrics } from '@kit.ArkUI'
 import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
 import Constants from '../common/Constants'
-import { AdminResult, AdminService, GlobalMail } from '../common/AdminService'
+import { AdminResult, AdminService, GlobalMail, GlobalMailPageResult } from '../common/AdminService'
+import { AdminRequestGate, AdminRequestTicket } from '../common/AdminRequestScope'
 import { EmptyState } from '../components/EmptyState'
 
 @Component
@@ -11,6 +12,7 @@ export struct GlobalMailPage {
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('adminMailRevision') @Watch('onMailRevision') mailRevision: number = 0
+  @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
   @State mailList: GlobalMail[] = []
   @State senderKeyword: string = ''
   @State recipientKeyword: string = ''
@@ -18,11 +20,38 @@ export struct GlobalMailPage {
   @State timeFilter: string = '全部'
   @State selectedMailIds: number[] = []
   @State deleteMailIds: number[] = []
+  @State isLoading: boolean = false
+  @State hasMore: boolean = false
+  private nextCursor: number = 0
+  private activeStartTime: string = ''
+  private readonly pageSize: number = 50
+  private requestGate: AdminRequestGate = new AdminRequestGate()
+  private searchTimer: number = -1
+  private visible: boolean = false
   private toast: PromptAction = this.getUIContext().getPromptAction()
 
   aboutToAppear(): void {
+    this.visible = true
     AdminService.initialize()
     this.refreshMails()
+  }
+
+  aboutToDisappear(): void {
+    this.visible = false
+    this.requestGate.cancel()
+    clearTimeout(this.searchTimer)
+  }
+
+  private onSessionChanged(): void {
+    this.requestGate.cancel()
+    this.mailList = []
+    this.selectedMailIds = []
+    this.deleteMailIds = []
+    this.nextCursor = 0
+    this.hasMore = false
+    if (this.visible) {
+      this.refreshMails()
+    }
   }
 
   private onMailRevision(): void {
@@ -56,7 +85,7 @@ export struct GlobalMailPage {
                   .border({ width: 0.5, color: $r('app.color.divider') })
                   .borderRadius(Constants.RADIUS_SMALL)
                   .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
-                  .onChange((value: string) => { this.senderKeyword = value })
+                  .onChange((value: string) => { this.senderKeyword = value; this.scheduleSearch() })
                 TextInput({ placeholder: '收件人', text: this.recipientKeyword })
                   .height(44)
                   .fontColor($r('app.color.text_primary'))
@@ -65,7 +94,7 @@ export struct GlobalMailPage {
                   .border({ width: 0.5, color: $r('app.color.divider') })
                   .borderRadius(Constants.RADIUS_SMALL)
                   .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
-                  .onChange((value: string) => { this.recipientKeyword = value })
+                  .onChange((value: string) => { this.recipientKeyword = value; this.scheduleSearch() })
                 TextInput({ placeholder: '主题', text: this.subjectKeyword })
                   .height(44)
                   .fontColor($r('app.color.text_primary'))
@@ -74,7 +103,7 @@ export struct GlobalMailPage {
                   .border({ width: 0.5, color: $r('app.color.divider') })
                   .borderRadius(Constants.RADIUS_SMALL)
                   .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
-                  .onChange((value: string) => { this.subjectKeyword = value })
+                  .onChange((value: string) => { this.subjectKeyword = value; this.scheduleSearch() })
               }
               .width('100%')
 
@@ -104,7 +133,10 @@ export struct GlobalMailPage {
               }
               .width('100%')
 
-              if (this.getFilteredMails().length === 0) {
+              if (this.isLoading && this.mailList.length === 0) {
+                Text($r('app.string.admin_loading'))
+                  .fontColor($r('app.color.text_secondary'))
+              } else if (this.getFilteredMails().length === 0) {
                 EmptyState({ icon: $r('sys.symbol.envelope'), message: '没有匹配的邮件', iconSize: 40 })
                   .height(220)
               } else {
@@ -114,6 +146,14 @@ export struct GlobalMailPage {
                   }, (item: GlobalMail): string => item.id.toString())
                 }
                 .width('100%')
+              }
+              if (this.hasMore) {
+                Button(this.isLoading ? $r('app.string.admin_loading') : $r('app.string.admin_loading_more'))
+                  .enabled(!this.isLoading)
+                  .onClick(() => { this.loadMails(false) })
+              } else if (this.mailList.length > 0 && !this.isLoading) {
+                Text($r('app.string.admin_all_loaded'))
+                  .fontColor($r('app.color.text_secondary'))
               }
               Blank().height(24)
             }
@@ -173,7 +213,7 @@ export struct GlobalMailPage {
       .backgroundColor(this.timeFilter === label ? $r('app.color.primary') : $r('app.color.card'))
       .borderRadius(Constants.RADIUS_FULL)
       .padding({ left: 12, right: 12 })
-      .onClick(() => { this.timeFilter = label })
+      .onClick(() => { this.timeFilter = label; this.refreshMails() })
   }
 
   @Builder
@@ -274,42 +314,65 @@ export struct GlobalMailPage {
   }
 
   private async refreshMails(): Promise<void> {
+    await this.loadMails(true)
+  }
+
+  private scheduleSearch(): void {
+    this.requestGate.cancel()
+    clearTimeout(this.searchTimer)
+    this.mailList = []
+    this.selectedMailIds = []
+    this.deleteMailIds = []
+    this.hasMore = false
+    this.isLoading = true
+    this.searchTimer = setTimeout(() => { this.refreshMails() }, 300)
+  }
+
+  private async loadMails(reset: boolean): Promise<void> {
+    if (!this.visible || this.authRole !== 'admin' || (!reset && (this.isLoading || !this.hasMore))) {
+      return
+    }
+    clearTimeout(this.searchTimer)
+    const ticket: AdminRequestTicket = this.requestGate.start()
+    if (reset) {
+      this.mailList = []
+      this.selectedMailIds = []
+      this.deleteMailIds = []
+      this.nextCursor = 0
+      this.hasMore = false
+      this.activeStartTime = AdminService.getMailStartTime(this.timeFilter)
+    }
+    this.isLoading = true
     try {
-      this.mailList = await AdminService.getMails()
+      const page: GlobalMailPageResult = await AdminService.getMails(this.recipientKeyword, this.senderKeyword,
+        this.subjectKeyword, this.nextCursor, this.pageSize, this.activeStartTime)
+      if (!this.requestGate.isCurrent(ticket)) {
+        return
+      }
+      const result: GlobalMail[] = this.mailList.slice()
+      for (let index = 0; index < page.list.length; index++) {
+        const item: GlobalMail = page.list[index]
+        if (!result.some((current: GlobalMail) => current.id === item.id)) {
+          result.push(item)
+        }
+      }
+      this.mailList = result
+      this.nextCursor = page.nextCursor
+      this.hasMore = page.hasMore
       this.removeMissingSelections()
     } catch (err) {
-      this.showToast('加载邮件数据失败')
+      if (this.requestGate.isCurrent(ticket)) {
+        this.showToast((err as Error).message || '加载邮件数据失败')
+      }
+    } finally {
+      if (this.requestGate.isCurrent(ticket)) {
+        this.isLoading = false
+      }
     }
   }
 
   private getFilteredMails(): GlobalMail[] {
-    const result: GlobalMail[] = []
-    const sender: string = this.senderKeyword.trim().toLowerCase()
-    const recipient: string = this.recipientKeyword.trim().toLowerCase()
-    const subject: string = this.subjectKeyword.trim().toLowerCase()
-    for (let i = 0; i < this.mailList.length; i++) {
-      const mail: GlobalMail = this.mailList[i]
-      if (mail.deleted) {
-        continue
-      }
-      if (sender !== '' && mail.sender.toLowerCase().indexOf(sender) < 0) {
-        continue
-      }
-      if (recipient !== '' && mail.recipient.toLowerCase().indexOf(recipient) < 0) {
-        continue
-      }
-      if (subject !== '' && mail.subject.toLowerCase().indexOf(subject) < 0) {
-        continue
-      }
-      if (this.timeFilter === '今天' && mail.time.indexOf('今天') !== 0) {
-        continue
-      }
-      if (this.timeFilter === '本周' && mail.time.indexOf('周') < 0 && mail.time.indexOf('今天') < 0 && mail.time.indexOf('昨天') < 0) {
-        continue
-      }
-      result.push(mail)
-    }
-    return result
+    return this.mailList
   }
 
   private isMailSelected(mailId: number): boolean {

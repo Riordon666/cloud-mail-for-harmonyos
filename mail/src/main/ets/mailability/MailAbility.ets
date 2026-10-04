@@ -41,6 +41,11 @@ export default class MailAbility extends UIAbility {
     AppStorage.setOrCreate('safeAreaTopPx', 0)
     AppStorage.setOrCreate('safeAreaBottomPx', 0)
     this.applySavedColorMode()
+    PushService.receiveWant(want)
+  }
+
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    PushService.receiveWant(want)
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -55,7 +60,7 @@ export default class MailAbility extends UIAbility {
     DraftService.initialize(this.context)
     AdminService.initialize()
     MailService.initialize()
-    PushService.initPush()
+    PushService.initialize(this.context, this)
     try {
       mainWindow = windowStage.getMainWindowSync()
       mainWindow.setWindowLayoutFullScreen(true)
@@ -127,9 +132,9 @@ export default class MailAbility extends UIAbility {
     }
     mainWindow = null
   }
-  onForeground(): void {}
+  onForeground(): void { PushService.refresh() }
   onBackground(): void {}
-  onDestroy(): void {}
+  onDestroy(): void { PushService.destroy() }
 }
 
 export function setAppColorMode(mode: number): void {

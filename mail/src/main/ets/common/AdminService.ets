@@ -1,5 +1,30 @@
 ﻿import { ApiException, ApiResponse } from './HttpClient'
 import { AdminApi } from '../api/AdminApi'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
+import { AdminRequestScope } from './AdminRequestScope'
+import { RequestScope } from './RequestScope'
+
+export class AdminUserPage {
+  list: AdminUser[]
+  total: number
+
+  constructor(list: AdminUser[], total: number) {
+    this.list = list
+    this.total = total
+  }
+}
+
+export class GlobalMailPageResult {
+  list: GlobalMail[]
+  nextCursor: number
+  hasMore: boolean
+
+  constructor(list: GlobalMail[], nextCursor: number, hasMore: boolean) {
+    this.list = list
+    this.nextCursor = nextCursor
+    this.hasMore = hasMore
+  }
+}
 
 export class AdminUser {
   id: number
@@ -118,6 +143,7 @@ export class AdminAnalytics {
 export class AdminResult {
   success: boolean
   message: string
+  generated: number = 0
 
   constructor(success: boolean, message: string) {
     this.success = success
@@ -136,6 +162,7 @@ class RemoteUser {
 
 class RemoteUserList {
   list: RemoteUser[] = []
+  total: number = 0
 }
 
 class RemoteRole {
@@ -156,6 +183,7 @@ class RemoteMail {
 
 class RemoteMailList {
   list: RemoteMail[] = []
+  nativeFilters: number = 0
 }
 
 class RemoteRegistrationCode {
@@ -204,10 +232,14 @@ export class AdminService {
     AppStorage.setOrCreate('registrationCodeRevision', 0)
   }
 
-  static async getUsers(): Promise<AdminUser[]> {
-    const response: ApiResponse = await AdminApi.users('', -1, 0, 1, 50)
+  static async getUsers(keyword: string, filter: string, page: number, size: number): Promise<AdminUserPage> {
+    const scope: RequestScope = AdminRequestScope.capture()
+    const status: number = filter === '正常' ? 0 : (filter === '禁用' ? 1 : -1)
+    const response: ApiResponse = await AdminApi.users(keyword.trim(), status, filter === '已删除' ? 1 : 0,
+      Math.max(1, Math.floor(page)), Math.max(1, Math.min(50, Math.floor(size))))
+    AdminRequestScope.ensureCurrent(scope)
     if (response.data === null) {
-      return []
+      return new AdminUserPage([], 0)
     }
     const payload: RemoteUserList = response.data as RemoteUserList
     const result: AdminUser[] = []
@@ -216,7 +248,7 @@ export class AdminService {
       result.push(new AdminUser(user.userId, user.email, user.type.toString(), user.status === 0 ? '正常' : '禁用',
         user.isDel === 1, user.sendCount))
     }
-    return result
+    return new AdminUserPage(result, payload.total)
   }
 
   static async getRoles(): Promise<AdminRole[]> {
@@ -250,18 +282,38 @@ export class AdminService {
     return result
   }
 
-  static async getMails(): Promise<GlobalMail[]> {
-    const response: ApiResponse = await AdminApi.allEmails('', '', '', 0, 50)
+  static async getMails(recipient: string, sender: string, subject: string, cursor: number,
+    size: number, startTime: string): Promise<GlobalMailPageResult> {
+    const scope: RequestScope = AdminRequestScope.capture()
+    const response: ApiResponse = await AdminApi.allEmails(recipient.trim(), sender.trim(), subject.trim(), cursor, size, startTime)
+    AdminRequestScope.ensureCurrent(scope)
     if (response.data === null) {
-      return []
+      return new GlobalMailPageResult([], 0, false)
     }
     const payload: RemoteMailList = response.data as RemoteMailList
+    if (payload.nativeFilters !== 1) {
+      throw new ApiException(-3, '当前邮箱服务尚未支持管理筛选，请先更新服务端', false)
+    }
     const result: GlobalMail[] = []
     for (let index = 0; index < payload.list.length; index++) {
       const email: RemoteMail = payload.list[index]
       result.push(new GlobalMail(email.emailId, email.sendEmail, email.toEmail, email.subject, email.createTime, email.isDel === 1))
     }
-    return result
+    const nextCursor: number = result.length === 0 ? 0 : result[result.length - 1].id
+    return new GlobalMailPageResult(result, nextCursor, result.length >= size && nextCursor > 0 && nextCursor !== cursor)
+  }
+
+  static getMailStartTime(filter: string, now: number = Date.now()): string {
+    if (filter === '全部') {
+      return ''
+    }
+    const date: Date = new Date(now)
+    date.setHours(0, 0, 0, 0)
+    if (filter === '本周') {
+      date.setDate(date.getDate() - (date.getDay() + 6) % 7)
+    }
+    // SQLite CURRENT_TIMESTAMP is UTC. Send an explicit instant, not a localized label.
+    return date.toISOString()
   }
 
   static async getRegistrationCodes(): Promise<RegistrationCode[]> {
@@ -318,11 +370,14 @@ export class AdminService {
   }
 
   static async updateUser(id: number, password: string, roleId: string, status: string): Promise<AdminResult> {
+    const scope: RequestScope = AdminRequestScope.capture()
     try {
       if (password !== '') {
         await AdminApi.setUserPassword(id, password)
       }
+      AdminRequestScope.ensureCurrent(scope)
       await AdminApi.setUserRole(id, Number(roleId))
+      AdminRequestScope.ensureCurrent(scope)
       await AdminApi.setUserStatus(id, status === '正常' ? 0 : 1)
       AdminService.notify('adminUserRevision')
       return new AdminResult(true, '')
@@ -418,17 +473,50 @@ export class AdminService {
     }
   }
 
-  static async generateRegistrationCodes(count: number, roleId: string): Promise<AdminResult> {
-    if (count <= 0) {
+  static async generateRegistrationCodes(count: number, roleId: string, expiryDays: number = 30): Promise<AdminResult> {
+    if (!Number.isInteger(count) || count < 1 || count > 20) {
       return new AdminResult(false, '请输入正确的生成数量')
     }
-    const code: string = 'HM-' + new Date().getTime().toString()
+    if (!Number.isInteger(expiryDays) || expiryDays < 1 || expiryDays > 365 ||
+      !Number.isSafeInteger(Number(roleId)) || Number(roleId) <= 0) {
+      return new AdminResult(false, '请选择有效角色及 1–365 天的有效期')
+    }
+    const scope: RequestScope = AdminRequestScope.capture()
+    const codes: string[] = []
+    let generated: number = 0
+    const expireTime: string = new Date(Date.now() + expiryDays * 86400000).toISOString()
     try {
-      await AdminApi.createRegistrationCode(code, Number(roleId), count, '2099-12-31 23:59:59')
+      // Generate the whole batch before sending: randomness failure must not leave an unreported batch.
+      for (let index = 0; index < count; index++) {
+        const bytes: Uint8Array = cryptoFramework.createRandom().generateRandomSync(16).data
+        let code: string = 'HM-'
+        for (let byteIndex = 0; byteIndex < bytes.length; byteIndex++) {
+          code += bytes[byteIndex].toString(16).padStart(2, '0')
+        }
+        if (bytes.length !== 16 || codes.indexOf(code) >= 0) {
+          throw new Error('Registration code randomness unavailable')
+        }
+        codes.push(code)
+      }
+      for (let index = 0; index < codes.length; index++) {
+        AdminRequestScope.ensureCurrent(scope)
+        await AdminApi.createRegistrationCode(codes[index], Number(roleId), 1, expireTime)
+        generated += 1
+      }
+      AdminRequestScope.ensureCurrent(scope)
       AdminService.notify('registrationCodeRevision')
-      return new AdminResult(true, '')
+      const result: AdminResult = new AdminResult(true, '')
+      result.generated = generated
+      return result
     } catch (err) {
-      return new AdminResult(false, AdminService.toErrorMessage(err))
+      if (generated > 0 && AdminRequestScope.isCurrent(scope)) {
+        AdminService.notify('registrationCodeRevision')
+      }
+      const result: AdminResult = new AdminResult(false,
+        '已确认生成 ' + generated.toString() + ' / ' + count.toString() + ' 个。' +
+        '其余未完成或结果未确认，请刷新列表核对后再操作。' + AdminService.toErrorMessage(err))
+      result.generated = generated
+      return result
     }
   }
 

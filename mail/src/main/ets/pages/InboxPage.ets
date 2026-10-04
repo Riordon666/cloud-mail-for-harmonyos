@@ -253,9 +253,6 @@ export struct InboxPage {
   }
 
   private openDetail(item: MailItem, index: number): void {
-    if (item.unread) {
-      this.markAsRead(item.id)
-    }
     const filtered: MailItem[] = this.getFiltered()
     const params: MailDetailParams = new MailDetailParams(item, filtered, index)
     this.pathStack.pushPathByName('DetailPage', params)

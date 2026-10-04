@@ -12,6 +12,11 @@ class RemoteAttachment {
   key: string = ''
 }
 
+class RemoteAddress {
+  address: string = ''
+  name: string = ''
+}
+
 class RemoteEmail {
   emailId: number = 0
   sendEmail: string | null = null
@@ -26,6 +31,7 @@ class RemoteEmail {
   bcc: string | null = null
   toEmail: string = ''
   toName: string = ''
+  recipient: string | null = null
   type: number = 0
   unread: number = 0
   createTime: string = ''
@@ -78,7 +84,10 @@ class SendMailRequest {
     this.emailId = emailId
     this.receiveEmail = receiveEmail
     this.text = content
-    this.content = content
+    // Compose is a plain-text editor; typed markup must stay literal in the HTML part.
+    this.content = '<div style="white-space:pre-wrap;overflow-wrap:anywhere;">' +
+      content.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        .replace(/\r\n|\r|\n/g, '<br>') + '</div>'
     this.subject = subject
     this.attachments = attachments
   }
@@ -135,7 +144,30 @@ export class MailService {
   }
 
   static async markRead(emailId: number): Promise<void> {
+    const origin: MailOrigin = new MailOrigin()
     await EmailApi.markRead([emailId])
+    MailService.ensureOrigin(origin)
+    MailDetailCache.selectScope(origin.scope)
+    const cached: MailItem | null = MailDetailCache.get(emailId)
+    if (cached !== null) {
+      cached.unread = false
+      MailDetailCache.put(cached)
+    }
+    MailService.notifyChange()
+  }
+
+  static async markOpenedRead(item: MailItem): Promise<MailItem> {
+    const origin: MailOrigin = new MailOrigin()
+    if (item.instanceId !== origin.instanceId || item.apiBaseUrl !== origin.apiBaseUrl ||
+      item.ownerEmail !== origin.ownerEmail || !Number.isSafeInteger(item.id) || item.id <= 0) {
+      throw new ApiException(-2, '邮件所属账号已切换，请重新打开邮件', false)
+    }
+    const result: MailItem = item.copy()
+    if (!item.detailLoaded || item.type !== 0 || !item.unread) { return result }
+    await MailService.markRead(item.id)
+    MailService.ensureOrigin(origin)
+    result.unread = false
+    return result
   }
 
   static async loadDetail(item: MailItem): Promise<MailItem> {
@@ -281,7 +313,8 @@ export class MailService {
     item.starred = remote.isStar === 1
     item.cc = MailService.toAddressList(remote.cc)
     item.bcc = MailService.toAddressList(remote.bcc)
-    item.toEmail = MailService.toSafeString(remote.toEmail)
+    const recipients: string[] = MailService.toAddressList(remote.recipient)
+    item.toEmail = recipients.length > 0 ? recipients.join(', ') : MailService.toSafeString(remote.toEmail)
     if (remote.type === 1) {
       item.name = MailService.toSafeString(remote.toName) || item.toEmail
       item.email = item.toEmail
@@ -309,12 +342,14 @@ export class MailService {
       return []
     }
     try {
-      const values: string[] = JSON.parse(rawValue) as string[]
+      const values: (string | RemoteAddress)[] = JSON.parse(rawValue) as (string | RemoteAddress)[]
+      if (!Array.isArray(values)) { return [] }
       const result: string[] = []
       for (let index = 0; index < values.length; index++) {
-        if (values[index] !== '') {
-          result.push(values[index])
-        }
+        const value: string | RemoteAddress = values[index]
+        const address: string = typeof value === 'string' ? value :
+          (value !== null && typeof value === 'object' ? MailService.toSafeString(value.address) : '')
+        if (address.trim() !== '' && result.indexOf(address.trim()) < 0) { result.push(address.trim()) }
       }
       return result
     } catch (err) {
@@ -323,13 +358,15 @@ export class MailService {
   }
 
   private static splitRecipients(rawValue: string): string[] {
-    const values: string[] = rawValue.replace('，', ',').replace(';', ',').split(',')
+    const values: string[] = rawValue.split(/[,，;；\r\n]+/)
     const result: string[] = []
     for (let index = 0; index < values.length; index++) {
       const email: string = values[index].trim()
-      if (email !== '' && email.indexOf('@') > 0 && email.indexOf('.') > 1) {
-        result.push(email)
+      if (email === '') { continue }
+      if (email.length > 254 || !/^[^\s@<>(),;:]+@[^\s@<>(),;:]+\.[^\s@<>(),;:]+$/.test(email)) {
+        throw new ApiException(-1, '收件人地址格式有误，请检查所有地址后重试', false)
       }
+      if (result.indexOf(email) < 0) { result.push(email) }
     }
     return result
   }

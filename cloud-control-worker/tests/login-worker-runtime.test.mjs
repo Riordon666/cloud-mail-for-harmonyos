@@ -115,6 +115,7 @@ async function fixture(t, respond) {
   }
   return {
     calls, query,
+    request(path, init) { return mf.dispatchFetch(CONTROL + path, init) },
     async call(flow, token = '') {
       return mf.dispatchFetch(CONTROL + flow.path, {
         method: flow.body ? 'POST' : 'GET',
@@ -235,4 +236,139 @@ test('workerd BOUND and anchor-session logins verify one identity and preserve i
   assert.deepEqual(await f.query('SELECT COUNT(*) AS n FROM platform_user'), [{ n: 1 }])
   assert.deepEqual(await f.query('SELECT local_user_key, local_email FROM instance_binding'),
     [{ local_user_key: '17', local_email: EMAIL }])
+})
+
+function verifiedResponse(call) {
+  if (call.url === ANCHOR + FLOWS[0].upstream) {
+    return upstreamJson({ code: 200, data: { identity: IDENTITY, status: 'BOUND', token: SESSION, email: EMAIL } })
+  }
+  if (call.url === ANCHOR + '/my/loginUserInfo') {
+    return upstreamJson({ code: 200, data: { userId: 17, email: EMAIL, role: { name: 'admin' }, permKeys: ['*'] } })
+  }
+  if (call.url === ANCHOR + '/huawei/me') {
+    return upstreamJson({ code: 200, data: { primaryEmail: EMAIL } })
+  }
+  throw new Error('Unexpected synthetic upstream path')
+}
+
+test('workerd malformed JWT and JSON null return 401/400, and public bodies are bounded', async t => {
+  const f = await fixture(t, () => { throw new Error('Invalid input must not reach upstream') })
+  for (const token of ['broken', '%.%.%', 'e30.bnVsbA.AAAA', 'A'.repeat(9000)]) {
+    const response = await f.call({ path: '/api/platform/me/bindings' }, token)
+    assert.equal(response.status, 401)
+    assert.equal((await response.json()).code, 401)
+  }
+  for (const body of ['null', '[]', '1', '"text"']) {
+    const response = await f.request(FLOWS[0].path, { method: 'POST', body })
+    assert.equal(response.status, 400)
+  }
+  const response = await f.request(FLOWS[0].path, { method: 'POST', body: JSON.stringify({ authorizationCode: 'x'.repeat(70000) }) })
+  assert.equal(response.status, 413)
+  assert.equal(f.calls.length, 0)
+})
+
+test('workerd D1 admin search supports long literal terms, Chinese, and percent without LIKE limits', async t => {
+  const f = await fixture(t, verifiedResponse)
+  const token = (await (await f.call(FLOWS[0])).json()).data.token
+  const long = 'prefix_' + 'a'.repeat(70) + '@runtime.test'
+  const chinese = '华为绑定名称搜索字面查询'.repeat(3)
+  await f.query(`UPDATE platform_user SET nick_name='${long} ${chinese}'`)
+  for (const keyword of [long, long.toUpperCase(), chinese]) {
+    const response = await f.call({ path: '/api/platform/admin/bindings?keyword=' + encodeURIComponent(keyword) }, token)
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).data.total, 1)
+  }
+  const percent = await f.call({ path: '/api/platform/admin/bindings?keyword=%25' }, token)
+  assert.equal((await percent.json()).data.total, 0)
+  const tooLong = await f.call({ path: '/api/platform/admin/bindings?keyword=' + 'x'.repeat(513) }, token)
+  assert.equal(tooLong.status, 400)
+})
+
+test('workerd instance verification and legacy reads refuse redirects, malformed and oversized upstream bodies', async t => {
+  let phase = 'login'
+  let redirect = true
+  const f = await fixture(t, call => {
+    if (phase === 'verify' && call.url === ANCHOR + '/my/loginUserInfo') {
+      return redirect ? new miniflare.Response('', { status: 302, headers: { Location: 'https://untrusted.runtime.test/data' } })
+        : upstreamJson({ code: 200, data: null })
+    }
+    if (phase === 'import' && call.url === ANCHOR + '/huawei/me') {
+      return redirect ? new miniflare.Response('', { status: 307, headers: { Location: 'https://untrusted.runtime.test/data' } })
+        : upstreamJson({ code: 200, data: { primaryEmail: 'x'.repeat(300000) } })
+    }
+    return verifiedResponse(call)
+  })
+  const token = (await (await f.call(FLOWS[0])).json()).data.token
+  for (const value of [true, false]) {
+    redirect = value
+    phase = 'verify'
+    let response = await f.call({ path: '/api/platform/instances/riordon-cloud-mail/verify-binding', body: { instanceToken: SESSION } }, token)
+    assert.equal(response.status, 502)
+    phase = 'import'
+    response = await f.call({ path: '/api/platform/admin/import-anchor-huawei', body: { instanceToken: SESSION } }, token)
+    assert.equal(response.status, 502)
+  }
+  assert.equal(f.calls.some(call => call.url.includes('untrusted')), false)
+})
+
+test('workerd disable plus reactivation prevents an in-flight old lifecycle from reviving its binding', async t => {
+  let started
+  const probeStarted = new Promise(resolve => { started = resolve })
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const f = await fixture(t, async call => {
+    if (call.url === 'https://external.runtime.test/api/my/loginUserInfo') {
+      started()
+      await gate
+      return upstreamJson({ code: 200, data: { userId: 77, email: 'old@external.runtime.test', role: { name: 'user' } } })
+    }
+    if (call.url === 'https://external.runtime.test/api/setting/websiteConfig') {
+      return upstreamJson({ code: 200, data: { title: 'External' } })
+    }
+    return verifiedResponse(call)
+  })
+  const token = (await (await f.call(FLOWS[0])).json()).data.token
+  await f.query("INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES('external','External','https://external.runtime.test/api','external.runtime.test',1)")
+  await f.query("INSERT INTO instance_binding(platform_user_id,instance_id,local_user_key,local_email) VALUES(1,'external','77','old@external.runtime.test')")
+  const pending = f.call({ path: '/api/platform/instances/external/verify-binding', body: { instanceToken: 'synthetic-instance-session' } }, token)
+  await probeStarted
+  const disabled = await f.request('/api/platform/admin/instances/external', { method: 'DELETE', headers: { Authorization: token } })
+  assert.equal(disabled.status, 200)
+  const added = await f.call({ path: '/api/platform/admin/instances', body: { apiBaseUrl: 'https://external.runtime.test/api' } }, token)
+  assert.equal(added.status, 200)
+  release()
+  assert.equal((await pending).status, 409)
+  assert.deepEqual(await f.query("SELECT status,lifecycle_version FROM mail_instance WHERE instance_id='external'"),
+    [{ status: 'ACTIVE', lifecycle_version: 3 }])
+  assert.deepEqual(await f.query("SELECT status FROM instance_binding WHERE instance_id='external'"), [{ status: 'DISABLED' }])
+})
+
+test('workerd concurrent legacy sync is leased and an expired old holder cannot delete newer rows', async t => {
+  let started
+  const fetchStarted = new Promise(resolve => { started = resolve })
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let listCalls = 0
+  const f = await fixture(t, async call => {
+    if (call.url.startsWith(ANCHOR + '/huawei/admin/list?')) {
+      const index = ++listCalls
+      if (index === 1) { started(); await gate }
+      return upstreamJson({ code: 200, data: { total: 1, list: [{ huaweiAccountId: index,
+        primaryEmail: 'legacy-' + index + '@runtime.test', huaweiUserId: 'masked-' + index }] } })
+    }
+    return verifiedResponse(call)
+  })
+  const token = (await (await f.call(FLOWS[0])).json()).data.token
+  const flow = { path: '/api/platform/admin/import-anchor-huawei', body: { instanceToken: SESSION } }
+  const old = f.call(flow, token)
+  await fetchStarted
+  const busy = await f.call(flow, token)
+  assert.equal(busy.status, 409)
+  await f.query('UPDATE legacy_import_lease SET lease_until=0')
+  const newer = await f.call(flow, token)
+  assert.equal(newer.status, 200)
+  release()
+  assert.equal((await old).status, 409)
+  assert.deepEqual(await f.query('SELECT source_account_id,primary_email FROM legacy_anchor_binding'),
+    [{ source_account_id: 2, primary_email: 'legacy-2@runtime.test' }])
 })

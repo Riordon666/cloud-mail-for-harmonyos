@@ -3,6 +3,7 @@
 	"name": "yunjianji-cloud-control",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-08-20",
+	"triggers": { "crons": ["* * * * *"] },
 	"observability": {
 		"enabled": true
 	},

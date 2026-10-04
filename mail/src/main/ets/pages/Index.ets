@@ -10,7 +10,13 @@ import { StarredPage } from "./StarredPage"
 import { SettingsPage } from "./SettingsPage"
 import { DetailPageContent } from "./DetailPage"
 import { ComposePageContent, ComposeParams } from "./ComposePage"
-import { MailDetailParams } from '../common/MailModels'
+import { MailDetailParams, MailItem } from '../common/MailModels'
+import { MailService } from '../common/MailService'
+import { MailDetailCache } from '../common/MailDetailCache'
+import { NativeCapabilities } from '../common/NativeCapabilities'
+import { SessionService } from '../common/SessionService'
+import { PushService } from '../common/PushService'
+import { PushOpenTarget } from '../common/PushModels'
 import { AuthService } from "../common/AuthService"
 import { AuthPage } from "./AuthPage"
 import { AccountsPage } from "./AccountsPage"
@@ -32,6 +38,9 @@ import { AccountCenterSheetHost } from "../components/AccountCenterSheetHost"
 struct Index {
   @State currentTab: number = 0
   @StorageLink('authToken') authToken: string = ''
+  @StorageLink('pushOpenRevision') @Watch('onPushOpenChanged') pushOpenRevision: number = 0
+  @StorageLink('platformRevision') @Watch('onPushSessionChanged') platformRevision: number = 0
+  @StorageLink('sessionRevision') @Watch('onPushSessionChanged') pushSessionRevision: number = 0
   @StorageLink('instanceRevision') @Watch('onInstanceChanged') instanceRevision: number = 0
   @StorageLink('safeAreaTopPx') safeAreaTopPx: number = 0
   @StorageLink('safeAreaBottomPx') safeAreaBottomPx: number = 0
@@ -51,6 +60,7 @@ struct Index {
   private starredScroller: Scroller = new Scroller()
   private settingsScroller: Scroller = new Scroller()
   private isHomePrepared: boolean = false
+  private pushOpenSequence: number = 0
 
   aboutToAppear(): void {
     AppStorage.setOrCreate("appPathStack", this.pathStack)
@@ -63,6 +73,7 @@ struct Index {
     const result = await AuthService.refreshSession()
     if (result.success && this.authToken !== '') {
       this.prepareHome()
+      this.openPushTarget()
     }
   }
 
@@ -85,6 +96,8 @@ struct Index {
         onAuthenticated: () => {
           this.currentTab = 0
           this.prepareHome()
+          PushService.refresh()
+          this.openPushTarget()
         }
       })
     } else {
@@ -313,6 +326,7 @@ struct Index {
       SplashPage({
         onSplashFinished: () => {
           this.showSplash = false
+          this.openPushTarget()
         }
       })
     }
@@ -323,7 +337,12 @@ struct Index {
   }
 
   private logout(): void {
-    AuthService.logout()
+    PushService.disable()
+    try {
+      AuthService.logout()
+    } catch (err) {
+      this.getUIContext().getPromptAction().showToast({ message: $r('app.string.logout_storage_failed') })
+    }
     this.currentTab = 0
   }
 
@@ -332,6 +351,60 @@ struct Index {
     this.pathStack.clear()
     this.isHomePrepared = false
     this.prepareHome()
+    PushService.refresh()
+  }
+
+  private onPushSessionChanged(): void {
+    PushService.refresh()
+  }
+
+  private onPushOpenChanged(): void {
+    this.openPushTarget()
+  }
+
+  private async openPushTarget(): Promise<void> {
+    if (this.showSplash || this.authToken === '' || !this.isHomePrepared) { return }
+    const target: PushOpenTarget | null = PushService.takeOpenTarget()
+    if (target === null) { return }
+    const openSequence: number = ++this.pushOpenSequence
+    const owner: string = (AppStorage.get('authEmail') as string | undefined) ?? ''
+    const revision: number = (AppStorage.get('sessionRevision') as number | undefined) ?? 0
+    const token: string = this.authToken
+    if (!PushOpenTarget.matches(target, PushService.currentProfileId(), SessionService.getActiveInstanceId(), owner)) {
+      this.getUIContext().getPromptAction().showToast({ message: $r('app.string.push_open_other_account') })
+      return
+    }
+    if (target.openMode === 'inbox') {
+      this.showAccountCenterSheet = false
+      this.currentTab = 0
+      this.pathStack.clear()
+      this.inboxSearchText = ''
+      const mailRevision: number = (AppStorage.get('mailRevision') as number | undefined) ?? 0
+      AppStorage.set('mailRevision', mailRevision + 1)
+      this.getUIContext().getPromptAction().showToast({ message: $r('app.string.push_open_inbox') })
+      return
+    }
+    const stub: MailItem = new MailItem()
+    stub.id = target.emailId
+    stub.accountId = target.accountId
+    stub.instanceId = target.instanceId
+    stub.apiBaseUrl = SessionService.getApiBaseUrl()
+    stub.ownerEmail = owner
+    stub.detailLoaded = false
+    try {
+      // A notification has no authoritative read/star flags. Fetch the record instead of merging this stub into cache.
+      MailDetailCache.selectScope(NativeCapabilities.sessionKey())
+      MailDetailCache.remove(stub.id)
+      const mail: MailItem = await MailService.loadDetail(stub)
+      if (openSequence !== this.pushOpenSequence ||
+        revision !== ((AppStorage.get('sessionRevision') as number | undefined) ?? 0) || token !== this.authToken ||
+        !PushOpenTarget.matches(target, PushService.currentProfileId(), SessionService.getActiveInstanceId(), owner) ||
+        mail.accountId !== target.accountId || mail.id !== target.emailId) { return }
+      this.showAccountCenterSheet = false
+      this.pathStack.pushPathByName('DetailPage', new MailDetailParams(mail, [mail], 0))
+    } catch (err) {
+      this.getUIContext().getPromptAction().showToast({ message: $r('app.string.push_open_failed') })
+    }
   }
 
   private async refreshUserIdentity(): Promise<void> {

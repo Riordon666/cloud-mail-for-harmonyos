@@ -111,10 +111,14 @@ export class AuthService {
     const token: string = SessionService.getToken()
     const apiBaseUrl: string = SessionService.getApiBaseUrl()
     LoginInstanceService.cancelPending()
-    SessionService.clearAllSessions()
-    PlatformSessionService.clear()
-    if (token !== '') {
-      AuthService.revokeServerSession(apiBaseUrl, token)
+    try {
+      SessionService.clearAllSessions()
+    } finally {
+      try {
+        PlatformSessionService.clear()
+      } finally {
+        if (token !== '') { AuthService.revokeServerSession(apiBaseUrl, token) }
+      }
     }
   }
 

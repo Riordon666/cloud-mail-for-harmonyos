@@ -1,12 +1,12 @@
 # 云笺集多实例中心服务
 
-该 Worker 只负责华为账号身份、邮箱实例目录、实例绑定关系和作用域角色。邮箱、邮件、密码与实例令牌仍归各 Cloud Mail 实例管理。
+该 Worker 负责华为账号身份、邮箱实例目录、实例绑定关系、作用域角色及邮件通知。邮箱和密码仍归各 Cloud Mail 实例管理；第三方实例通知在用户明确授权后加密托管其会话令牌。
 
 ## 安全边界
 
 - 邮箱密码由客户端直接发送到目标实例的 `/api/login`，不会发送到本服务。
-- 本服务仅短暂使用实例返回的令牌调用该实例 `/api/my/loginUserInfo` 完成身份与管理员权限校验，令牌不会写入 D1。
-- D1 仅保存华为身份标识、实例地址、绑定邮箱、已校验角色和审计记录。
+- 普通登录/绑定仅短暂使用实例令牌核对身份。只有用户明确同意云端代查时，才以 AES-GCM 加密托管当前实例令牌；关闭通知、解绑、设备过期或实例停用/地址改变后清理，源端明确拒绝授权也会清空凭据。
+- D1 保存华为身份、实例地址、绑定关系、角色、审计、推送事件与设备令牌；短期保存限长的发件人与主题，有效期为 24 小时，过期后不再用于推送，并由后台定期清理，后台清理可能存在延迟。不保存邮件正文、附件或独立验证码字段。
 - 只有 `SUPER_ADMIN` 能登记实例地址，且仅允许标准 HTTPS 公网域名，避免把服务变成任意请求代理。
 - 登录前公开的 `/api/platform/public/instances` 仅返回启用实例的名称、地址与 ID，不包含用户邮箱、绑定信息或角色。
 - 华为授权码只发送到配置好的主服务身份桥接接口，不发送给所选第三方邮箱实例；新用户无需在主服务注册邮箱。
@@ -30,7 +30,7 @@
 - `POST /api/platform/auth/huawei`：保留为同一安全桥接的兼容入口，不重复消费授权码。
 - `POST /api/platform/auth/anchor`：保留旧客户端的主服务会话换取平台会话能力；完整身份由主服务认证后返回，不接受客户端填写的邮箱或华为 ID。
 - 老平台用户的脱敏身份只在完整华为身份与已验证主邮箱同时吻合时原地升级，保留原平台用户 ID 和全部实例绑定；重复或冲突身份拒绝自动合并。
-- 平台只保存绑定关系，不保存第三方实例密码或会话。退出登录或本地实例会话失效后，访问该第三方实例仍需输入对应密码进行验证。
+- 平台不保存第三方实例密码；主动授权通知后才加密托管代查会话。退出登录或本地实例会话失效后，访问该实例仍需重新验证。
 
 本地检查：`npm run typecheck`、`npm run test:logic`；主服务另运行 `node --test tests/huawei-platform-login.test.mjs tests/native-mail.test.mjs`。本地测试不代表生产部署或真机验收完成。
 
@@ -47,3 +47,53 @@
 完整本地回归：本目录执行 `npm run typecheck`、`npm run test:logic` 和 `npm run test:runtime`；主服务执行 `node --test tests/huawei-platform-login.test.mjs tests/huawei-account-lifecycle.test.mjs tests/native-mail.test.mjs`。
 
 `test:runtime` 在本地 Miniflare/workerd 中运行真实 Worker，使用隔离 D1 与模拟上游，不访问生产账号。登录身份请求必须使用 `redirect: 'manual'` 并显式拒绝 3xx；Workers 运行时不支持 `redirect: 'error'`，仅使用 Node fetch mock 无法检出此类兼容性错误。
+
+## 1.2.3 多实例通知与审计修复
+
+华为项目固定为 `101653523864578710`。`riordon-cloud-mail` 通过私有收信事件接入；其他兼容实例需要用户明确同意云端代查，可选 Webhook 事件即时唤醒。仅通知当前实例，不允许客户端指定目标平台账号或任意抓取地址。需要获批华为 `MAIL` 分类、包含推送能力的签名 Profile 和用户系统通知授权。
+
+本次新增迁移 0004–0008：基础推送、实例生命周期、预览、多实例授权代查、Webhook 配置/唤醒。部署前先备份再应用现有 D1；不需新数据库或队列。先迁移并部署中心，再部署自有邮件 Worker 的预览生产端，最后安装客户端。实际部署与验证状态见 `../release-assets/VALIDATION-1.2.3.md`。
+
+Secret（不写入配置、日志或手机包）：
+
+- `HUAWEI_PUSH_SERVICE_ACCOUNT`：API Console 下载的服务账号 JSON，含 `project_id/key_id/sub_account/private_key`。中心用 WebCrypto PS256 生成一小时 JWT，直接调用 Huawei V3，不执行 OAuth 换 token，也不读取本地密钥文件。
+- `PUSH_EVENT_SECRET`：独立随机高熵共享值，至少 32 字符，中心与自有邮件 Worker 相同。邮件 Worker 通过 `PUSH_CONTROL` 服务绑定访问 `yunjianji-cloud-control`，没有公网 URL 回退。
+- `PLATFORM_JWT_SECRET`：沿用现有平台会话密钥；另以域隔离 HMAC 派生仅能撤销一个设备登录代际的凭据，数据库仅保存该凭据的哈希。
+- `PUSH_POLL_KEY`：独立随机 32 字节密钥，标准 Base64 编码（44 字符、末尾 `=`）。用于 AES-GCM 加密邮箱会话，AAD 绑定用户、实例地址、邮箱、设备与 profile；勿随意轮换，否则现有授权需重新开启。它不是 Webhook 密钥，也不交给第三方管理员。
+
+接口（均沿用 `{code,message,data}` 响应）：
+
+| 接口 | 认证与精确 JSON 字段 |
+| --- | --- |
+| `POST /v1/push/devices` | 平台 Bearer；`deviceId,pushToken,appProfileId,enabled:true,instanceId,showPreview`；第三方还要求 `cloudPollConsent:true,mailboxToken`，实际核对源端身份；返回 `deviceId,appProfileId,expiresAt,unregisterToken` |
+| `POST /v1/push/devices/unregister` | 平台 Bearer；`deviceId,appProfileId`；只注销同一用户和同一登录代际 |
+| `POST /v1/push/devices/revoke` | 无平台会话；`deviceId,appProfileId,unregisterToken`；供退出时断网后的有限权限重试，不支持注册、查阅邮件或切换所有者 |
+| `POST /v1/push/events` | 自有服务绑定 + Bearer `PUSH_EVENT_SECRET`；`eventId,emailId,accountId,localUserId,receivedAt` 及可选 `sender,subject`，旧生产者兼容 |
+| `POST /v1/push/webhook` | 原样 `Authorization: 实例专用密钥`，不带 Bearer；忽略正文，只持久合并该实例唤醒任务 |
+| `/api/platform/admin/instances/:id/push-webhook` | ACTIVE SUPER_ADMIN Bearer；GET 状态，POST 签发/轮换（仅本次返回密钥），DELETE 停用 |
+
+`localUserId` 是邮箱所有者用户 ID，`accountId` 是实际收件主/副邮箱 ID，不能混用。数字 ID 传十进制字符串，拒绝不安全大整数。可信事件仅接受白名单，预览清理控制字符并限长；`pushOwnerEmail` 来自已验证绑定。第三方普通用户列表可能不含账号 ID，内部代查使用 accountId=0、pushOpenMode=inbox 安全打开收件箱，不猜测副邮箱归属；公开事件接口不开放此捷径。
+
+`deviceId/appProfileId` 使用随机 UUID。每次登录/切号生成新匿名 profile，先在设备绑定，再上报；退出先解除设备 profile，并持有旧 profile 的窄权限撤销凭据重试中心清理。已撤销/无效/过期 profile 在 90 天墓碑期内不可复活，409 时应安全解除旧 profile、处理原注册清理后生成新 profile；不得绕过 token 所有权限制。墓碑删除后同 ID 可由持有当前有效会话的用户重新注册，因此客户端始终生成新随机 ID，服务端不作永久不可复用承诺；此时旧事件和旧平台令牌均已过期。心跳返回稳定 `unregisterToken`。平台密钥轮换后，客户端下一次注册刷新该凭据。
+
+投递与保留策略：
+
+- 事件落 D1 后才应答成功，只为收件时间已存在的 ACTIVE 注册快照创建投递行；后续新登录、重试或新设备不会补发旧邮件。历史 email 型 `local_user_key` 不做猜测匹配，需要正常登录重新验证数字 ID。
+- 即时 `waitUntil` 尝试投递，每分钟 cron 兜底；每轮最多 10 条、20 秒起批预算、每次 HTTP 超时 5 秒、60 秒投递租约，最多 6 次指数退避。失败不影响收件；通知不是保证送达的邮件存储渠道。
+- 每次发送前重新检查平台用户、实例、绑定 ID/用户 ID/邮箱、profile、token 哈希、设备及事件有效期。解绑/停用通过 D1 trigger 原子撤销；token 轮换取消旧 token 的排队快照。
+- 通知默认显示限长发件人与主题，showPreview=false 时只显示通用提醒。正文不展示，但主题本身可能含验证码。`profileId` 抑制旧登录在途通知；确定性 `appMessageId/notifyId` 减少重复。点击仍须客户端再次校验身份与邮箱作用域。
+- 事件有效期 24 小时、幂等记录保留 7 天；Huawei 离线缓存至多 1 小时。设备每次注册续期 30 天，无心跳到期停推；非活跃 profile 墓碑保留 90 天（超过平台 JWT 最长 7 天），随后分批清理。每个用户最多 10 个活跃设备。
+- 每分钟注册/会话注销每用户最多 30 次、公开窄撤销每来源 IP 哈希最多 30 次、已认证事件源最多 300 次；D1 窗口计数短期保留，不记录原始 IP。超额 429 应退避。公开端点的高强度恶意流量仍应配合 Cloudflare WAF，不把应用内配额描述成抗 DDoS 保证。
+- 无效 token 仅按 Huawei 明确 token 格式/平台原因失效；项目/权益/鉴权错误不会误删所有正常设备。日志只有固定阶段标签，绝不记录原始请求、token、JWT、服务账号或上游诊断消息。
+
+审计修复：历史同步按源实例使用带期限的租约，所有写入/清理检查当前租约；实例停用/恢复递增生命周期版本，旧远端验证不能在新生命周期提交绑定；搜索采用 `instr` 字面子串而非受 50-byte 限制的 LIKE；所有带实例凭据的校验/历史读取拒绝重定向并限制响应；损坏 JWT 返回 401，JSON 非对象返回 400，过大输入返回 413。
+
+### 授权代查与 Webhook
+
+普通代查每分钟最多检查 10 个到期 source，并发 2，每次核对 `/my/loginUserInfo` 后访问该用户 `/email/list`；不访问管理员接口或任意请求地址，拒绝重定向，单响应最多 128 KiB。初次注册用最新邮件 ID 建立游标，不补发历史邮件。后续按升序扫描，待完成邮件不跳过；任务失败退避，授权错误清空令牌。数量较多或服务异常时会超过一分钟。
+
+Webhook 使用每实例随机 32 字节密钥，数据库只保存哈希，与登记的 API 地址绑定；每分钟最多接受 60 次并合并任务。接收端不读取请求体，不能用伪造收件人触发跨用户推送；只即时检查本实例已经授权且有效的 source。每次最多 10 个、并发 2、45 秒租约，未尽/繁忙任务保留供后续和 cron 接续；与定时代查共享游标及幂等事件，不重复通知。GET 配置不暴露密钥，轮换和停用会撤销旧密钥。实例地址变化或停用也自动撤销。
+
+原版 Cloud Mail Webhook **仍会传输正文及验证码等字段**，虽然本接收端不解析、保存或记录。管理员须评估告知；不接受该传输范围时可以不用 Webhook 或让源端仅发送空对象。管理员教程：`../release-assets/WEBHOOK-ADMIN-GUIDE.md`。
+
+验证命令：`npm run typecheck`、`npm run test:logic`、`npm run test:runtime`。runtime 使用隔离真实 workerd/D1 和合成凭据，全部源邮箱/Huawei 请求被拦截，不发送真实通知。

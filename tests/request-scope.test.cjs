@@ -17,6 +17,8 @@ function loadSource(name, imports, storage) {
   const module = { exports: {} }
   new Function('require', 'module', 'exports', 'AppStorage', compiled)(
     (specifier) => {
+      if (specifier === './DiagnosticStore') return loadSource('DiagnosticStore', {})
+      if (specifier === './DateTimeUtils') return loadSource('DateTimeUtils', {})
       assert.ok(Object.hasOwn(imports, specifier), 'Unexpected import: ' + specifier)
       return imports[specifier]
     }, module, module.exports, storage)

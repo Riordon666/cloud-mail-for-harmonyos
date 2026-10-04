@@ -25,6 +25,10 @@ import { SessionService } from '../common/SessionService'
 import { PlatformSessionService } from '../common/PlatformSessionService'
 import { AccountBindingCleanup } from '../common/AccountBindingCleanup'
 import { setAppColorMode } from '../mailability/MailAbility'
+import { PushService } from '../common/PushService'
+import { notificationManager } from '@kit.NotificationKit'
+import { DiagnosticStage, DiagnosticStore } from '../common/DiagnosticStore'
+import { ApiException } from '../common/HttpClient'
 
 class ChangeLogItem {
   version: string
@@ -62,6 +66,14 @@ export struct SettingsPage {
   @State showPasswordDialog: boolean = false
   @State showDeleteAccountDialog: boolean = false
   @State profileSubmitting: boolean = false
+  @StorageLink('pushEnabled') @Watch('onPushEnabledChanged') pushEnabled: boolean = false
+  @State pushSwitchOn: boolean = false
+  @StorageLink('pushStatus') pushStatus: string = 'off'
+  @State pushSubmitting: boolean = false
+  @StorageLink('pushShowPreview') @Watch('onPushPreviewChanged') pushShowPreview: boolean = true
+  @StorageLink('pushIsPolling') pushIsPolling: boolean = false
+  @State previewSwitchOn: boolean = true
+  @State previewSubmitting: boolean = false
   @State newPassword: string = ''
   @State confirmPassword: string = ''
   @State showChangeLogCover: boolean = false
@@ -87,6 +99,14 @@ export struct SettingsPage {
   private readonly repositoryUrl: string = 'https://github.com/Riordon666/cloud-mail-for-harmonyos'
   private readonly telegramGroupUrl: string = 'https://t.me/CloudMailforHarmonyOSGroup'
   private readonly changeLogs: ChangeLogItem[] = [
+    new ChangeLogItem('1.2.3', '2026.10.04', [
+      '新增新邮件通知，支持通知预览和多实例接入',
+      '新增问题诊断，支持查看错误码和复制诊断信息',
+      '修复多收件人显示、已读状态同步及纯文本邮件格式问题',
+      '完善转发附件提示，修复管理列表分页筛选和注册码生成问题',
+      '修复账号绑定与角色设置的部分异常',
+      '优化登录凭证存储、搜索及异常处理'
+    ]),
     new ChangeLogItem('1.2.2', '2026.09.26', [
       '新增登录页切换实例的功能',
       '修复了切换未登录实例时导致当前邮箱退出的问题',
@@ -171,6 +191,9 @@ export struct SettingsPage {
       this.currentColorMode = ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET
     }
     this.loadHuaweiIdentity()
+    this.pushSwitchOn = this.pushEnabled
+    this.previewSwitchOn = this.pushShowPreview
+    PushService.refresh()
   }
 
   aboutToDisappear(): void {
@@ -262,8 +285,14 @@ export struct SettingsPage {
           .backgroundColor($r('app.color.card'))
           .border({ width: 1, color: $r('app.color.divider') })
 
+          this.PushSettingsCard()
+
           this.SectionTitle('隐私与支持')
           Column() {
+            this.SettingsCard(this.diagnosticText($r('app.string.diagnostics_title')),
+              this.diagnosticText($r('app.string.diagnostics_settings_hint')), '',
+              $r('sys.symbol.questionmark_circle'), () => { this.openDiagnostics() })
+            Divider().color($r('app.color.divider')).margin({ left: 56, right: 16 })
             this.SettingsCard('隐私政策', '了解数据使用方式', '', $r('sys.symbol.lock_shield'), () => { this.openPrivacyPolicy() })
             Divider().color($r('app.color.divider')).margin({ left: 56, right: 16 })
             this.SettingsCard('关于', '云笺集 · HarmonyOS 原生邮件客户端', this.getAppVersionLabel(),
@@ -346,6 +375,137 @@ export struct SettingsPage {
       onDisappear: () => { this.showAboutSheet = false },
       enableOutsideInteractive: false
     })
+  }
+
+  @Builder
+  private PushSettingsCard() {
+    Column({ space: Constants.GAP_SMALL }) {
+      Row({ space: Constants.GAP_SMALL }) {
+        SymbolGlyph($r('sys.symbol.bell'))
+          .fontSize(Constants.SIZE_ICON_MEDIUM)
+          .fontColor([$r('app.color.text_primary')])
+        Column({ space: 4 }) {
+          Text($r('app.string.push_title'))
+            .fontSize(Constants.FONT_SIZE_SUBTITLE)
+            .fontColor($r('app.color.text_primary'))
+          Text(this.pushStatusResource())
+            .fontSize(Constants.FONT_SIZE_SMALL)
+            .fontColor($r('app.color.text_secondary'))
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.pushSwitchOn })
+          .enabled(!this.pushSubmitting)
+          .onChange((enabled: boolean) => { this.changePushEnabled(enabled) })
+      }.width('100%')
+      Text($r('app.string.push_privacy'))
+        .fontSize(Constants.FONT_SIZE_SMALL)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+      Row({ space: Constants.GAP_SMALL }) {
+        Column({ space: 4 }) {
+          Text($r('app.string.push_preview_title'))
+            .fontSize(Constants.FONT_SIZE_COMMON)
+            .fontColor($r('app.color.text_primary'))
+          Text($r('app.string.push_preview_description'))
+            .fontSize(Constants.FONT_SIZE_SMALL)
+            .fontColor($r('app.color.text_secondary'))
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.previewSwitchOn })
+          .enabled(this.pushEnabled && !this.pushSubmitting && !this.previewSubmitting)
+          .onChange((showPreview: boolean) => { this.changePushPreview(showPreview) })
+      }.width('100%')
+      Text($r('app.string.push_supported_service'))
+        .fontSize(Constants.FONT_SIZE_SMALL)
+        .fontColor($r('app.color.text_tertiary'))
+        .width('100%')
+      Row({ space: Constants.GAP_MEDIUM }) {
+        Button($r('app.string.push_system_settings'))
+          .onClick(() => { this.openNotificationSettings() })
+        if (this.pushEnabled || this.pushStatus === 'pending_off') {
+          Button($r('app.string.push_retry'))
+            .enabled(!this.pushSubmitting)
+            .onClick(() => { PushService.refresh() })
+        }
+      }.width('100%').justifyContent(FlexAlign.End)
+    }
+    .padding(Constants.PADDING_EDGE)
+    .width('100%')
+    .borderRadius(Constants.RADIUS_CARD)
+    .backgroundColor($r('app.color.card'))
+    .border({ width: 1, color: $r('app.color.divider') })
+  }
+
+  private pushStatusResource(): Resource {
+    if (this.pushStatus === 'on') {
+      return this.pushIsPolling ? $r('app.string.push_status_polling') : $r('app.string.push_status_on')
+    }
+    if (this.pushStatus === 'syncing') { return $r('app.string.push_status_syncing') }
+    if (this.pushStatus === 'error') { return $r('app.string.push_status_error') }
+    if (this.pushStatus === 'login') { return $r('app.string.push_status_login') }
+    if (this.pushStatus === 'pending_off') { return $r('app.string.push_status_pending_off') }
+    return $r('app.string.push_status_off')
+  }
+
+  private async changePushEnabled(enabled: boolean): Promise<void> {
+    if (this.pushSubmitting) { return }
+    this.pushSwitchOn = enabled
+    if (!enabled) { PushService.disable(); return }
+    this.pushSubmitting = true
+    try {
+      const instanceId: string = SessionService.getActiveInstanceId()
+      const mailboxOwner: string = this.authEmail
+      const platformOwner: string = PlatformSessionService.getHuaweiUserId()
+      const polling: boolean = instanceId !== InstanceRegistry.getDefaultInstanceId()
+      if (polling) {
+        const answer = await this.toast.showDialog({
+          title: $r('app.string.push_poll_consent_title'),
+          message: $r('app.string.push_poll_consent_message'),
+          buttons: [
+            { text: $r('app.string.common_cancel'), color: $r('app.color.text_secondary') },
+            { text: $r('app.string.push_poll_consent_accept'), color: $r('app.color.primary') }
+          ]
+        })
+        if (answer.index !== 1) { return }
+      }
+      if (platformOwner !== PlatformSessionService.getHuaweiUserId()) { throw new Error('Push login changed') }
+      await PushService.enable(this.getUIContext().getHostContext() as common.UIAbilityContext,
+        polling, instanceId, mailboxOwner)
+    } catch (err) {
+      this.showDiagnosticError(err, DiagnosticStage.PUSH, $r('app.string.push_enable_failed'))
+      this.pushEnabled = (AppStorage.get('pushEnabled') as boolean | undefined) ?? false
+    } finally {
+      this.pushSubmitting = false
+      this.pushSwitchOn = this.pushEnabled
+    }
+  }
+
+  private onPushEnabledChanged(): void {
+    this.pushSwitchOn = this.pushEnabled
+  }
+
+  private onPushPreviewChanged(): void {
+    this.previewSwitchOn = this.pushShowPreview
+  }
+
+  private async changePushPreview(showPreview: boolean): Promise<void> {
+    if (this.previewSubmitting || this.pushSubmitting || !this.pushEnabled) { return }
+    this.previewSwitchOn = showPreview
+    this.previewSubmitting = true
+    try {
+      await PushService.setShowPreview(showPreview)
+    } catch (err) {
+      this.showDiagnosticError(err, DiagnosticStage.PUSH_PREVIEW, $r('app.string.push_preview_save_failed'))
+    } finally {
+      this.previewSubmitting = false
+      this.previewSwitchOn = this.pushShowPreview
+    }
+  }
+
+  private async openNotificationSettings(): Promise<void> {
+    try {
+      await notificationManager.openNotificationSettings(this.getUIContext().getHostContext() as common.UIAbilityContext)
+    } catch (err) {
+      this.showDiagnosticError(err, DiagnosticStage.NOTIFICATION_SETTINGS, $r('app.string.push_settings_failed'))
+    }
   }
 
   @Builder
@@ -1393,6 +1553,26 @@ export struct SettingsPage {
     return 'v' + this.getAppVersionName()
   }
 
+  private diagnosticText(resource: Resource): string {
+    try {
+      return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? ''
+    } catch (err) { return '' }
+  }
+
+  private showDiagnosticError(error: Object, stage: DiagnosticStage, fallback: Resource): void {
+    const code: string = error instanceof ApiException ? DiagnosticStore.code(DiagnosticStage.API, error.code) :
+      DiagnosticStore.error(stage, error)
+    this.showToast(this.diagnosticText(fallback) + ' [' + code + ']')
+  }
+
+  private async openDiagnostics(): Promise<void> {
+    try {
+      await this.getUIContext().getRouter().pushUrl({ url: 'pages/DiagnosticsPage' })
+    } catch (err) {
+      this.showDiagnosticError(err, DiagnosticStage.DIAGNOSTICS, $r('app.string.diagnostics_open_failed'))
+    }
+  }
+
   private getAppVersionName(): string {
     try {
       const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
@@ -1400,7 +1580,7 @@ export struct SettingsPage {
       return info.versionName
     } catch (err) {
       console.error('get app version failed')
-      return '1.2.2'
+      return '1.2.3'
     }
   }
 
@@ -1411,7 +1591,7 @@ export struct SettingsPage {
       return info.versionCode
     } catch (err) {
       console.error('get app version code failed')
-      return 1020002
+      return 1020003
     }
   }
 

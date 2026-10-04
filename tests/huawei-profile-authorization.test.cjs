@@ -114,13 +114,15 @@ function pageRuntime(cached = false) {
   const requests = []
   const calls = []
   const toasts = []
-  const Page = new Function('authentication', 'util', 'HuaweiProfileAuthorization', 'hilog', '$r', compiled)({
+  const Page = new Function('authentication', 'util', 'HuaweiProfileAuthorization', 'hilog', '$r',
+    'DiagnosticStore', 'DiagnosticStage', compiled)({
     HuaweiIDProvider: class { createAuthorizationWithHuaweiIDRequest() { return {} } },
     AuthenticationController: class {
       executeRequest(request, callback) { requests.push({ request, callback }) }
     }
   }, { generateRandomUUID: () => 'state-only-for-test' }, { needsAuthorization: () => !cached },
-  { info: () => {}, error: () => {} }, id => id)
+  { info: () => {}, error: () => {} }, id => id,
+  { nativeError() {}, record() {} }, { HUAWEI_PROFILE: 'HUAWEI_PROFILE' })
   const page = new Page()
   Object.assign(page, {
     pageActive: true, isSubmitting: false, directoryReady: true, directoryLoading: false,

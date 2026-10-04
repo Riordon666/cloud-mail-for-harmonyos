@@ -63,6 +63,7 @@ function createHarness() {
   const database = new DatabaseSync(':memory:')
   database.exec(readFileSync(new URL('../migrations/0001_platform_identity.sql', import.meta.url), 'utf8'))
   database.exec(readFileSync(new URL('../migrations/0003_legacy_anchor_import_and_owner_guard.sql', import.meta.url), 'utf8'))
+  database.exec(readFileSync(new URL('../migrations/0005_instance_lifecycle_and_import_lease.sql', import.meta.url), 'utf8'))
   database.exec(
     "INSERT INTO platform_user " +
     "(platform_user_id, huawei_user_id, open_id, nick_name, platform_role) VALUES " +

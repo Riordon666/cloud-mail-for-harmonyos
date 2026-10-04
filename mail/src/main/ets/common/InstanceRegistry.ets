@@ -62,6 +62,7 @@ export class InstanceRegistry {
   }
 
   static save(instance: MailInstance): void {
+    const previous: MailInstance[] = InstanceRegistry.instances.slice()
     let replaced: boolean = false
     for (let index = 0; index < InstanceRegistry.instances.length; index++) {
       if (InstanceRegistry.instances[index].instanceId === instance.instanceId) {
@@ -73,15 +74,21 @@ export class InstanceRegistry {
     if (!replaced) {
       InstanceRegistry.instances.push(instance)
     }
-    InstanceRegistry.persist()
+    try { InstanceRegistry.persist() } catch (err) {
+      InstanceRegistry.instances = previous
+      throw (err as Error)
+    }
   }
 
   static updateSession(instanceId: string, email: string, role: string, roleName: string,
     accountId: number, instanceRole: string = ''): void {
-    const instance: MailInstance | null = InstanceRegistry.find(instanceId)
-    if (instance === null) {
+    const previous: MailInstance | null = InstanceRegistry.find(instanceId)
+    if (previous === null) {
       return
     }
+    const instance: MailInstance = new MailInstance(previous.instanceId, previous.displayName,
+      previous.apiBaseUrl, previous.originHost, previous.localEmail, previous.localRole,
+      previous.localRoleName, previous.accountId, previous.instanceRole)
     instance.localEmail = email
     instance.localRole = role
     instance.localRoleName = roleName
@@ -195,7 +202,7 @@ export class InstanceRegistry {
       InstanceRegistry.registryPreferences.putSync('activeInstanceId', InstanceRegistry.activeInstanceId)
       InstanceRegistry.registryPreferences.flushSync()
     } catch (err) {
-      console.error('persist instance registry failed')
+      throw new Error('保存邮箱服务信息失败，请检查设备存储后重试')
     }
   }
 }

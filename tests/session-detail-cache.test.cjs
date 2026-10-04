@@ -28,10 +28,13 @@ function harness() {
   const storage = new Map();
   const events = [];
   const { SessionService } = load('SessionService', {
-    '@kit.ArkData': { preferences: {} },
+    '@kit.ArkData': { preferences: { getPreferencesSync: () => ({
+      getSync: (_key, fallback) => fallback, putSync() {}, deleteSync() {}, clearSync() {}, flushSync() {}
+    }) } },
     './Constants': { default: {} },
     './InstanceModels': {},
     './InstanceRegistry': { InstanceRegistry: {
+      initialize() {},
       getInstances: () => [...instances.values()], getDefaultInstanceId: () => 'one',
       find: id => instances.get(id) || null, getActiveInstanceId: () => active,
       getActiveInstance: () => instances.get(active),
@@ -44,6 +47,7 @@ function harness() {
     './MailDetailCache': { MailDetailCache }
   }, { AppStorage: { get: key => storage.get(key), set: (key, val) => storage.set(key, val),
     setOrCreate: (key, val) => storage.set(key, val) } });
+  SessionService.initialize({});
   const item = new models.MailItem();
   item.id = 1; item.detailLoaded = true; item.body = 'Private full mail';
   MailDetailCache.selectScope('one'); MailDetailCache.put(item);

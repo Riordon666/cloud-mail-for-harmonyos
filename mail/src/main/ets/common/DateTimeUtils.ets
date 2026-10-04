@@ -1,4 +1,4 @@
-export class DateTimeUtils {
+﻿export class DateTimeUtils {
   private static readonly localDateTimeFormatter: Intl.DateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
     year: 'numeric',
     month: '2-digit',
@@ -27,6 +27,21 @@ export class DateTimeUtils {
     formatted = formatted.replace('/', '-')
     formatted = formatted.replace('/', '-')
     return formatted.replace(',', '')
+  }
+
+  // Keep the recorded UTC instant; display it in the device's timezone with an explicit offset.
+  static formatDiagnosticTime(value: string): string {
+    if (value.trim() === '') { return '' }
+    const date: Date = new Date(DateTimeUtils.normalizeUtcDateTime(value.trim()))
+    if (Number.isNaN(date.getTime())) { return '' }
+    const offset: number = -date.getTimezoneOffset()
+    const absoluteOffset: number = Math.abs(offset)
+    const zone: string = 'UTC' + (offset >= 0 ? '+' : '-') +
+      Math.floor(absoluteOffset / 60).toString().padStart(2, '0') + ':' +
+      (absoluteOffset % 60).toString().padStart(2, '0')
+    return date.getFullYear().toString() + '-' + (date.getMonth() + 1).toString().padStart(2, '0') + '-' +
+      date.getDate().toString().padStart(2, '0') + ' ' + date.getHours().toString().padStart(2, '0') + ':' +
+      date.getMinutes().toString().padStart(2, '0') + ':' + date.getSeconds().toString().padStart(2, '0') + ' ' + zone
   }
 
   private static normalizeUtcDateTime(value: string): string {

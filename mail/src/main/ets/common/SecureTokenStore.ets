@@ -1,5 +1,6 @@
 ﻿import { asset } from '@kit.AssetStoreKit'
 import { util } from '@kit.ArkTS'
+import { BusinessError } from '@kit.BasicServicesKit'
 
 export class SecureTokenStore {
   private static readonly INSTANCE_PREFIX: string = 'cloudmail.instance.token.'
@@ -31,7 +32,7 @@ export class SecureTokenStore {
 
   private static save(alias: string, secret: string): void {
     if (alias === '' || secret === '') {
-      return
+      throw new Error('Secure token must not be empty')
     }
     const query: asset.AssetMap = new Map()
     query.set(asset.Tag.ALIAS, SecureTokenStore.toBytes(alias))
@@ -39,17 +40,16 @@ export class SecureTokenStore {
     update.set(asset.Tag.SECRET, SecureTokenStore.toBytes(secret))
     try {
       asset.updateSync(query, update)
-      return
     } catch (err) {
+      if ((err as BusinessError).code !== asset.ErrorCode.NOT_FOUND) { throw (err as Error) }
       const attributes: asset.AssetMap = new Map()
       attributes.set(asset.Tag.ALIAS, SecureTokenStore.toBytes(alias))
       attributes.set(asset.Tag.SECRET, SecureTokenStore.toBytes(secret))
       attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED)
-      try {
-        asset.addSync(attributes)
-      } catch (addError) {
-        console.error('save secure token failed')
-      }
+      asset.addSync(attributes)
+    }
+    if (SecureTokenStore.get(alias) !== secret) {
+      throw new Error('Secure token persistence could not be verified')
     }
   }
 
@@ -65,7 +65,8 @@ export class SecureTokenStore {
       const secret: Uint8Array = result[0].get(asset.Tag.SECRET) as Uint8Array
       return SecureTokenStore.fromBytes(secret)
     } catch (err) {
-      return ''
+      if ((err as BusinessError).code === asset.ErrorCode.NOT_FOUND) { return '' }
+      throw (err as Error)
     }
   }
 
@@ -75,7 +76,10 @@ export class SecureTokenStore {
     try {
       asset.removeSync(query)
     } catch (err) {
-      console.info('secure token already removed')
+      if ((err as BusinessError).code !== asset.ErrorCode.NOT_FOUND) { throw (err as Error) }
+    }
+    if (SecureTokenStore.get(alias) !== '') {
+      throw new Error('Secure token removal could not be verified')
     }
   }
 

@@ -1,6 +1,7 @@
 ﻿import { http } from '@kit.NetworkKit'
 import { SessionService } from './SessionService'
 import { RequestScope } from './RequestScope'
+import { DiagnosticStage, DiagnosticStore } from './DiagnosticStore'
 
 export class ApiResponse {
   code: number = -1
@@ -12,12 +13,14 @@ export class ApiException extends Error {
   code: number
   message: string
   retryable: boolean
+  diagnosticId: string
 
   constructor(code: number, message: string, retryable: boolean) {
     super(message)
     this.code = code
-    this.message = message
+    this.message = code === -2 ? message : message + ' [' + DiagnosticStore.code(DiagnosticStage.API, code) + ']'
     this.retryable = retryable
+    this.diagnosticId = code === -2 ? '' : DiagnosticStore.record(DiagnosticStage.API, code)
   }
 }
 
@@ -67,7 +70,7 @@ export class HttpClient {
     const scope: RequestScope = HttpClient.captureScope()
     const token: string = tokenOverride === '' ? scope.token : tokenOverride
     const url: string = HttpClient.createUrl(scope.apiBaseUrl, path)
-    let lastError: ApiException = new ApiException(-1, '网络连接失败，请检查网络后重试', true)
+    let lastError: ApiException | null = null
     const retryTimes: number = method === http.RequestMethod.GET ? 2 : 1
     for (let attempt = 0; attempt < retryTimes; attempt++) {
       HttpClient.ensureCurrentScope(scope)
@@ -86,12 +89,13 @@ export class HttpClient {
         }
       }
     }
-    throw lastError
+    throw lastError === null ? new ApiException(-1, '网络连接失败，请检查网络后重试', true) : lastError
   }
 
   private static async requestOnce(url: string, method: http.RequestMethod, body: string, requiresAuthorization: boolean,
     token: string, scope: RequestScope): Promise<ApiResponse> {
     const request: http.HttpRequest = http.createHttp()
+    let status: number = 0
     try {
       let response: http.HttpResponse
       if (requiresAuthorization && token !== '') {
@@ -137,6 +141,7 @@ export class HttpClient {
           })
         }
       }
+      status = response.responseCode
       // A late response must never update or log out a different instance/account.
       HttpClient.ensureCurrentScope(scope)
       if (response.responseCode === 401) {
@@ -164,11 +169,14 @@ export class HttpClient {
       return apiResponse
     } catch (err) {
       if (err instanceof ApiException) {
+        DiagnosticStore.request(err.diagnosticId, 'mail', method, url, status)
         throw err
       }
       HttpClient.ensureCurrentScope(scope)
       console.error('http request failed')
-      throw new ApiException(-1, '网络连接失败，请检查网络后重试', true)
+      const failure: ApiException = new ApiException(-1, '网络连接失败，请检查网络后重试', true)
+      DiagnosticStore.request(failure.diagnosticId, 'mail', method, url, status, DiagnosticStore.errorCode(err))
+      throw failure
     } finally {
       request.destroy()
     }

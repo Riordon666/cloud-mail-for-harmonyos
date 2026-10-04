@@ -35,6 +35,7 @@
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "launchType": "singleton",
         "skills": [
           {
             "entities": [
@@ -43,6 +44,9 @@
             "actions": [
               "ohos.want.action.home"
             ]
+          },
+          {
+            "actions": ["action.ohos.push.listener"]
           }
         ]
       }

@@ -1,4 +1,12 @@
-interface Env {
+import { acceptPushEvent, drainPushOutbox, enqueueMailPushEvent, maintainPushOutbox, registerPushDevice,
+  unregisterPushDevice, type PushSecrets } from './push.ts'
+import { boundedJson, PushError } from './push-common.ts'
+import { pollMailboxes, pollMailboxWakes } from './push-poll.ts'
+import { webhookGuide } from './webhook-guide.ts'
+import { acceptWebhook, getWebhookConfiguration, rotateWebhookConfiguration,
+  disableWebhookConfiguration } from './push-webhook.ts'
+
+interface Env extends PushSecrets {
   DB: D1Database
   PLATFORM_JWT_SECRET: string
   ANCHOR_INSTANCE_API_BASE_URL: string
@@ -37,6 +45,7 @@ interface MailInstanceRow {
   api_base_url: string
   origin_host: string
   status: string
+  lifecycle_version: number
 }
 
 interface BindingCountRow {
@@ -219,8 +228,9 @@ function isAllowedOrigin(origin: string, configured: string): boolean {
 
 async function parseBody(request: Request): Promise<JsonObject> {
   try {
-    return await request.json() as JsonObject
-  } catch {
+    return await boundedJson(request, 65536)
+  } catch (error) {
+    if (error instanceof PushError && error.status === 413) throw new HttpError(413, 413, '请求内容过大')
     throw new HttpError(400, 400, '请求内容不是有效的 JSON')
   }
 }
@@ -294,24 +304,30 @@ async function issuePlatformToken(user: PlatformUserRow, secret: string): Promis
 }
 
 async function verifyPlatformToken(token: string, secret: string): Promise<PlatformTokenPayload> {
-  const parts = token.split('.')
-  if (parts.length !== 3) {
+  try {
+    const parts = token.split('.')
+    if (token.length > 8192 || parts.length !== 3 || parts.some(part => !/^[A-Za-z0-9_-]+$/.test(part))) {
+      throw new Error('invalid_token')
+    }
+    const header = jsonObject(JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0]))))
+    if (header.alg !== 'HS256' || header.typ !== 'JWT') throw new Error('invalid_token')
+    const signingInput = parts[0] + '.' + parts[1]
+    const key = await importJwtKey(secret)
+    const signatureBytes = base64UrlDecode(parts[2])
+    const valid = await crypto.subtle.verify('HMAC', key, signatureBytes.buffer as ArrayBuffer,
+      new TextEncoder().encode(signingInput))
+    if (!valid) throw new Error('invalid_token')
+    const payload = jsonObject(JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1]))))
+    const now = Math.floor(Date.now() / 1000)
+    if (typeof payload.sub !== 'number' || !Number.isSafeInteger(payload.sub) || payload.sub < 1 ||
+      typeof payload.iat !== 'number' || !Number.isSafeInteger(payload.iat) || payload.iat > now + 300 ||
+      typeof payload.exp !== 'number' || !Number.isSafeInteger(payload.exp) || payload.exp <= now ||
+      payload.exp <= payload.iat || typeof payload.huaweiUserId !== 'string' || payload.huaweiUserId === '' ||
+      typeof payload.role !== 'string') throw new Error('invalid_token')
+    return { sub: payload.sub, iat: payload.iat, exp: payload.exp, huaweiUserId: payload.huaweiUserId, role: payload.role }
+  } catch {
     throw new HttpError(401, 401, '平台登录已失效，请重新登录')
   }
-  const signingInput = parts[0] + '.' + parts[1]
-  const key = await importJwtKey(secret)
-  const signatureBytes = base64UrlDecode(parts[2])
-  const valid = await crypto.subtle.verify('HMAC', key, signatureBytes.buffer as ArrayBuffer,
-    new TextEncoder().encode(signingInput))
-  if (!valid) {
-    throw new HttpError(401, 401, '平台登录已失效，请重新登录')
-  }
-  const payloadText = new TextDecoder().decode(base64UrlDecode(parts[1]))
-  const payload = JSON.parse(payloadText) as PlatformTokenPayload
-  if (payload.exp <= Math.floor(Date.now() / 1000)) {
-    throw new HttpError(401, 401, '平台登录已过期，请重新登录')
-  }
-  return payload
 }
 
 function bearerToken(request: Request): string {
@@ -572,17 +588,20 @@ async function verifyInstanceUser(instance: MailInstanceRow, instanceToken: stri
   if (instanceToken === '') {
     throw new HttpError(400, 400, '缺少实例登录令牌')
   }
-  const response = await fetch(instance.api_base_url + '/my/loginUserInfo', {
-    headers: { 'Accept': 'application/json', 'Authorization': instanceToken },
-    signal: AbortSignal.timeout(15000)
-  })
-  const envelope = await response.json() as CloudMailEnvelope
-  if (!response.ok || envelope.code !== 200 || envelope.data === undefined) {
+  const envelope = await fetchAnchorEnvelope<CloudMailEnvelope>(instance.api_base_url + '/my/loginUserInfo',
+    instanceToken, '邮箱账号验证失败，请重新登录该实例')
+  if (envelope.code !== 200 || envelope.data === undefined) {
     throw new HttpError(401, 401, '邮箱账号验证失败，请重新登录该实例')
   }
-  if (textValue(envelope.data.email) === '') {
+  const data = jsonObject(envelope.data)
+  if (textValue(data.email) === '' || textValue(data.email).length > 320 ||
+    (data.userId !== undefined && !(typeof data.userId === 'number' && Number.isSafeInteger(data.userId) && data.userId > 0) &&
+      !(typeof data.userId === 'string' && /^[1-9][0-9]{0,19}$/.test(data.userId)))) {
     throw new HttpError(502, 502, '实例未返回有效邮箱账号')
   }
+  if (data.role !== undefined) jsonObject(data.role)
+  if (data.permKeys !== undefined && (!Array.isArray(data.permKeys) ||
+    data.permKeys.some(value => typeof value !== 'string'))) throw new HttpError(502, 502, '实例权限信息无效')
   return envelope.data
 }
 
@@ -611,7 +630,8 @@ function bindingUpsert(env: Env, user: PlatformUserRow, instance: MailInstanceRo
   const localRoleName = textValue(localUser.role?.name)
   return env.DB.prepare(
     'INSERT INTO instance_binding (platform_user_id, instance_id, local_user_key, local_email, ' +
-    'local_role_name, instance_role, verified_time) VALUES (?, ?, ?, ?, ?, ?, ?) ' +
+    'local_role_name, instance_role, verified_time) SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS ' +
+    '(SELECT 1 FROM mail_instance WHERE instance_id = ? AND status = \'ACTIVE\' AND lifecycle_version = ?) ' +
     'ON CONFLICT(platform_user_id, instance_id) DO UPDATE SET local_user_key = excluded.local_user_key, ' +
     'local_email = excluded.local_email, local_role_name = excluded.local_role_name, ' +
     'instance_role = excluded.instance_role, status = \'ACTIVE\', verified_time = ' +
@@ -620,7 +640,7 @@ function bindingUpsert(env: Env, user: PlatformUserRow, instance: MailInstanceRo
     'julianday(instance_binding.verified_time) + 1.0 / 86400000) END, ' +
     'update_time = CURRENT_TIMESTAMP'
   ).bind(user.platform_user_id, instance.instance_id, localUserKey, localEmail, localRoleName, instanceRole,
-    new Date().toISOString())
+    new Date().toISOString(), instance.instance_id, instance.lifecycle_version)
 }
 
 function auditInsert(env: Env, userId: number, instanceId: string | null, action: string,
@@ -653,15 +673,21 @@ async function persistInstanceBinding(env: Env, user: PlatformUserRow, instance:
     env, user.platform_user_id, instance.instance_id, roleIsAdmin(localUser))
 
   const runBatch = async (role: string): Promise<void> => {
-    await env.DB.batch([
+    const result = await env.DB.batch([
       bindingUpsert(env, user, instance, localUser, role),
-      auditInsert(env, user.platform_user_id, instance.instance_id, auditAction, auditDetail)
+      env.DB.prepare('INSERT INTO platform_audit_log(platform_user_id,instance_id,action,detail) ' +
+        'SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM mail_instance WHERE instance_id=? ' +
+        'AND status=\'ACTIVE\' AND lifecycle_version=?)')
+        .bind(user.platform_user_id, instance.instance_id, auditAction, auditDetail, instance.instance_id,
+          instance.lifecycle_version)
     ])
+    if (result[0].meta.changes !== 1) throw new HttpError(409, 409, '实例状态已变化，请重新验证绑定')
   }
 
   try {
     await runBatch(instanceRole)
   } catch (error) {
+    if (error instanceof HttpError) throw error
     const foreign = await foreignLocalBinding(env, user.platform_user_id, instance.instance_id, localUserKey)
     if (foreign !== null) {
       throw new HttpError(409, 409, '该实例邮箱已经绑定其他华为账号')
@@ -754,7 +780,8 @@ function configuredAnchor(env: Env): MailInstanceRow {
     display_name: '云笺集主服务',
     api_base_url: anchorBase,
     origin_host: new URL(anchorBase).hostname,
-    status: 'ACTIVE'
+    status: 'ACTIVE',
+    lifecycle_version: 1
   }
 }
 
@@ -766,7 +793,8 @@ async function persistAnchorSession(env: Env, user: PlatformUserRow, anchorInsta
     'origin_host = excluded.origin_host, status = \'ACTIVE\', update_time = CURRENT_TIMESTAMP'
   ).bind(ANCHOR_INSTANCE_ID, '云笺集主服务', anchorInstance.api_base_url, anchorInstance.origin_host,
     user.platform_user_id).run()
-  await persistInstanceBinding(env, user, anchorInstance, localUser, 'ANCHOR_LOGIN', textValue(localUser.email))
+  await persistInstanceBinding(env, user, await loadInstance(env, ANCHOR_INSTANCE_ID), localUser,
+    'ANCHOR_LOGIN', textValue(localUser.email))
 }
 
 function platformLoginView(user: PlatformUserRow, token: string): JsonObject {
@@ -907,14 +935,19 @@ async function fetchAnchorEnvelope<T>(url: string, instanceToken: string, failur
   try {
     response = await fetch(url, {
       headers: { 'Accept': 'application/json', 'Authorization': instanceToken },
+      redirect: 'manual',
       signal: AbortSignal.timeout(15000)
     })
   } catch {
     throw new HttpError(502, 502, failureMessage)
   }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel()
+    throw new HttpError(502, 502, '实例接口发生重定向，请检查服务地址')
+  }
   let payload: T
   try {
-    payload = await response.json() as T
+    payload = await boundedJson(response, 262144) as T
   } catch {
     throw new HttpError(502, 502, failureMessage)
   }
@@ -933,6 +966,7 @@ async function verifyAnchorImportAuthority(env: Env, user: PlatformUserRow,
   if (huaweiEnvelope.code !== 200 || huaweiEnvelope.data === undefined) {
     throw new HttpError(403, 403, '主实例华为账号验证失败')
   }
+  jsonObject(huaweiEnvelope.data)
   const primaryEmail = textValue(huaweiEnvelope.data.primaryEmail).toLowerCase()
   if (primaryEmail === '') {
     throw new HttpError(403, 403, '主实例未返回绑定邮箱')
@@ -954,16 +988,17 @@ async function verifyAnchorImportAuthority(env: Env, user: PlatformUserRow,
 }
 
 export async function loadLegacyAnchorBindings(anchorBase: string,
-  instanceToken: string): Promise<{ list: AnchorAdminBindingItem[], sourceTotal: number }> {
+  instanceToken: string, onPage?: () => Promise<void>): Promise<{ list: AnchorAdminBindingItem[], sourceTotal: number }> {
   const pageSize = 100
   const maximumPages = 100
   const byAccountId = new Map<number, AnchorAdminBindingItem>()
   let sourceTotal = 0
   for (let page = 1; page <= maximumPages; page++) {
+    if (onPage) await onPage()
     const envelope = await fetchAnchorEnvelope<AnchorAdminBindingEnvelope>(
       anchorBase + '/huawei/admin/list?page=' + page + '&size=' + pageSize,
       instanceToken, '无法读取主实例华为账号列表')
-    if (envelope.code !== 200 || envelope.data === undefined || !Array.isArray(envelope.data.list)) {
+    if (envelope.code !== 200 || envelope.data === undefined || envelope.data === null || !Array.isArray(envelope.data.list)) {
       throw new HttpError(502, 502, '主实例返回的华为账号列表格式无效')
     }
     const pageItems = envelope.data.list
@@ -973,6 +1008,7 @@ export async function loadLegacyAnchorBindings(anchorBase: string,
     }
     sourceTotal = Math.floor(reportedTotal)
     for (const item of pageItems) {
+      jsonObject(item)
       const accountId = Number(item.huaweiAccountId)
       const primaryEmail = textValue(item.primaryEmail)
       if (!Number.isInteger(accountId) || accountId < 1 || primaryEmail === '' || byAccountId.has(accountId)) {
@@ -999,44 +1035,66 @@ async function handleImportAnchorHuawei(request: Request, env: Env,
     throw new HttpError(400, 400, '缺少主实例管理员令牌')
   }
   const authority = await verifyAnchorImportAuthority(env, user, instanceToken)
-  const source = await loadLegacyAnchorBindings(authority.anchorBase, instanceToken)
   const importMarker = crypto.randomUUID()
-  const statements: D1PreparedStatement[] = source.list.map((item) => env.DB.prepare(
-    'INSERT INTO legacy_anchor_binding (source_instance_id, source_account_id, masked_huawei_user_id, ' +
-    'nick_name, avatar_url, primary_email, profile_update_time, source_create_time, import_marker) ' +
-    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_instance_id, source_account_id) DO UPDATE SET ' +
-    'masked_huawei_user_id = excluded.masked_huawei_user_id, nick_name = excluded.nick_name, ' +
-    'avatar_url = excluded.avatar_url, primary_email = excluded.primary_email, ' +
-    'profile_update_time = excluded.profile_update_time, source_create_time = excluded.source_create_time, ' +
-    'import_marker = excluded.import_marker, update_time = CURRENT_TIMESTAMP'
-  ).bind(ANCHOR_INSTANCE_ID, Number(item.huaweiAccountId), textValue(item.huaweiUserId),
-    textValue(item.nickName) || null, textValue(item.avatarUrl) || null,
-    textValue(item.primaryEmail).toLowerCase(), textValue(item.profileUpdateTime) || null,
-    textValue(item.createTime) || null, importMarker))
-
-  // A failed remote read never reaches this point, so an incomplete source response cannot clear prior data.
-  // Batches are intentionally bounded to stay below per-invocation D1 statement limits.
-  for (let index = 0; index < statements.length; index += 40) {
-    await env.DB.batch(statements.slice(index, index + 40))
+  const claimed = await env.DB.prepare(
+    'INSERT INTO legacy_import_lease(instance_id,lease_id,lease_until) VALUES(?,?,?) ' +
+    'ON CONFLICT(instance_id) DO UPDATE SET lease_id=excluded.lease_id,lease_until=excluded.lease_until ' +
+    'WHERE legacy_import_lease.lease_until<=? RETURNING lease_id'
+  ).bind(ANCHOR_INSTANCE_ID, importMarker, Date.now() + 300000, Date.now()).first<{ lease_id: string }>()
+  if (!claimed) throw new HttpError(409, 409, '历史账号正在同步，请稍后重试')
+  const guard = 'EXISTS (SELECT 1 FROM legacy_import_lease WHERE instance_id=? AND lease_id=?)'
+  const renew = async (): Promise<void> => {
+    const now = Date.now()
+    const result = await env.DB.prepare('UPDATE legacy_import_lease SET lease_until=? ' +
+      'WHERE instance_id=? AND lease_id=? AND lease_until>?')
+      .bind(now + 300000, ANCHOR_INSTANCE_ID, importMarker, now).run()
+    if (result.meta.changes !== 1) throw new HttpError(409, 409, '同步任务已失效，请重新同步')
   }
-  await env.DB.batch([
-    env.DB.prepare(
-      'DELETE FROM legacy_anchor_binding WHERE source_instance_id = ? AND import_marker <> ?'
-    ).bind(ANCHOR_INSTANCE_ID, importMarker),
-    auditInsert(env, user.platform_user_id, ANCHOR_INSTANCE_ID, 'ANCHOR_LEGACY_IMPORT',
-      JSON.stringify({ imported: source.list.length, sourceTotal: source.sourceTotal }))
-  ])
-  return jsonResponse(request, env, { imported: source.list.length, sourceTotal: source.sourceTotal })
+  try {
+    const source = await loadLegacyAnchorBindings(authority.anchorBase, instanceToken, renew)
+    const statements: D1PreparedStatement[] = source.list.map((item) => env.DB.prepare(
+      'INSERT INTO legacy_anchor_binding (source_instance_id, source_account_id, masked_huawei_user_id, ' +
+      'nick_name, avatar_url, primary_email, profile_update_time, source_create_time, import_marker) ' +
+      'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ' + guard +
+      ' ON CONFLICT(source_instance_id, source_account_id) DO UPDATE SET ' +
+      'masked_huawei_user_id = excluded.masked_huawei_user_id, nick_name = excluded.nick_name, ' +
+      'avatar_url = excluded.avatar_url, primary_email = excluded.primary_email, ' +
+      'profile_update_time = excluded.profile_update_time, source_create_time = excluded.source_create_time, ' +
+      'import_marker = excluded.import_marker, update_time = CURRENT_TIMESTAMP'
+    ).bind(ANCHOR_INSTANCE_ID, Number(item.huaweiAccountId), textValue(item.huaweiUserId),
+      textValue(item.nickName) || null, textValue(item.avatarUrl) || null,
+      textValue(item.primaryEmail).toLowerCase(), textValue(item.profileUpdateTime) || null,
+      textValue(item.createTime) || null, importMarker, ANCHOR_INSTANCE_ID, importMarker))
+    // Even a timed-out old holder cannot write or clean a newer holder's rows:
+    // every mutation checks the lease ID inside the atomic D1 statement.
+    for (let index = 0; index < statements.length; index += 40) {
+      await renew()
+      await env.DB.batch(statements.slice(index, index + 40))
+    }
+    await renew()
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM legacy_anchor_binding WHERE source_instance_id=? AND import_marker<>? AND ' + guard)
+        .bind(ANCHOR_INSTANCE_ID, importMarker, ANCHOR_INSTANCE_ID, importMarker),
+      env.DB.prepare('INSERT INTO platform_audit_log(platform_user_id,instance_id,action,detail) ' +
+        'SELECT ?,?,?,? WHERE ' + guard).bind(user.platform_user_id, ANCHOR_INSTANCE_ID, 'ANCHOR_LEGACY_IMPORT',
+        JSON.stringify({ imported: source.list.length, sourceTotal: source.sourceTotal }), ANCHOR_INSTANCE_ID, importMarker)
+    ])
+    return jsonResponse(request, env, { imported: source.list.length, sourceTotal: source.sourceTotal })
+  } finally {
+    await env.DB.prepare('UPDATE legacy_import_lease SET lease_until=0 WHERE instance_id=? AND lease_id=?')
+      .bind(ANCHOR_INSTANCE_ID, importMarker).run()
+  }
 }
 
 async function handleAdminBindings(request: Request, env: Env, user: PlatformUserRow,
   url: URL): Promise<Response> {
   requireSuperAdmin(user)
   const keyword = textValue(url.searchParams.get('keyword'))
+  if (keyword.length > 512) throw new HttpError(400, 400, '搜索关键词过长')
   const page = positiveInteger(url.searchParams.get('page'), 1, 1000000)
   const size = positiveInteger(url.searchParams.get('size'), 20, 50)
   const offset = (page - 1) * size
-  const pattern = '%' + keyword + '%'
+  const pattern = keyword.toLowerCase()
   const commonCte =
     'WITH visible_legacy AS (' +
     'SELECT l.legacy_binding_id, l.source_instance_id, l.masked_huawei_user_id, l.nick_name, l.avatar_url, ' +
@@ -1052,11 +1110,13 @@ async function handleAdminBindings(request: Request, env: Env, user: PlatformUse
     '\'MEMBER\', l.source_create_time, l.legacy_binding_id, l.source_instance_id, l.primary_email ' +
     'FROM visible_legacy l), ' +
     'filtered_users AS (SELECT au.* FROM all_users au WHERE (? = \'\' ' +
-    'OR COALESCE(au.nick_name, \'\') LIKE ? OR au.huawei_user_id LIKE ? OR COALESCE(au.legacy_email, \'\') LIKE ? ' +
+    'OR instr(lower(COALESCE(au.nick_name, \'\')), ?) > 0 OR instr(lower(au.huawei_user_id), ?) > 0 ' +
+    'OR instr(lower(COALESCE(au.legacy_email, \'\')), ?) > 0 ' +
     'OR (au.record_type = \'PLATFORM\' AND EXISTS (SELECT 1 FROM instance_binding sb ' +
     'INNER JOIN mail_instance si ON si.instance_id = sb.instance_id ' +
     'WHERE sb.platform_user_id = au.platform_user_id AND sb.status = \'ACTIVE\' AND si.status = \'ACTIVE\' ' +
-    'AND (sb.local_email LIKE ? OR si.display_name LIKE ? OR si.origin_host LIKE ?))))) '
+    'AND (instr(lower(sb.local_email), ?) > 0 OR instr(lower(si.display_name), ?) > 0 ' +
+    'OR instr(lower(si.origin_host), ?) > 0))))) '
   const countRow = await env.DB.prepare(
     commonCte + 'SELECT COUNT(*) AS count_value FROM filtered_users'
   ).bind(ANCHOR_INSTANCE_ID, keyword, pattern, pattern, pattern, pattern, pattern, pattern)
@@ -1215,7 +1275,7 @@ async function handleDisableInstance(request: Request, env: Env, user: PlatformU
 
 async function loadInstance(env: Env, instanceId: string): Promise<MailInstanceRow> {
   const instance = await env.DB.prepare(
-    'SELECT instance_id, display_name, api_base_url, origin_host, status FROM mail_instance ' +
+    'SELECT instance_id, display_name, api_base_url, origin_host, status, lifecycle_version FROM mail_instance ' +
     'WHERE instance_id = ? LIMIT 1'
   ).bind(instanceId).first<MailInstanceRow>()
   if (instance === null || instance.status !== 'ACTIVE') {
@@ -1243,11 +1303,34 @@ async function handleVerifyBinding(request: Request, env: Env, user: PlatformUse
   })
 }
 
-async function route(request: Request, env: Env): Promise<Response> {
+async function route(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   if (request.method === 'OPTIONS') {
     return emptyResponse(request, env)
   }
   const url = new URL(request.url)
+  if (request.method === 'GET' && url.pathname === '/push-webhook-guide') return webhookGuide()
+  const webhookMatch = url.pathname.match(/^\/v1\/push\/webhook(?:\/([A-Za-z0-9_-]{1,128}))?$/)
+  if (webhookMatch !== null) {
+    const result = await acceptWebhook(request, env, webhookMatch[1])
+    ctx?.waitUntil((async () => {
+      try {
+        await pollMailboxWakes(env, (event, instanceId, guard) =>
+          enqueueMailPushEvent(env, event, instanceId, Date.now(), guard), result.instanceId)
+        await drainPushOutbox(env)
+      } catch { console.error('push_webhook_wake_failed') }
+    })())
+    return jsonResponse(request, env, { accepted: result.accepted })
+  }
+  if (request.method === 'POST' && url.pathname === '/v1/push/events') {
+    const result = await acceptPushEvent(request, env)
+    // Durable enqueue completes before acknowledging the mail Worker. Cron is
+    // the recovery path if this best-effort low-latency drain is interrupted.
+    ctx?.waitUntil(drainPushOutbox(env).catch(() => { console.error('push_drain_failed') }))
+    return jsonResponse(request, env, result)
+  }
+  if (request.method === 'POST' && url.pathname === '/v1/push/devices/revoke') {
+    return jsonResponse(request, env, await unregisterPushDevice(request, env))
+  }
   if (request.method === 'GET' && url.pathname === '/health') {
     return jsonResponse(request, env, { service: 'yunjianji-cloud-control', status: 'ok' })
   }
@@ -1264,6 +1347,24 @@ async function route(request: Request, env: Env): Promise<Response> {
     return handleAnchorLogin(request, env)
   }
   const user = await requireUser(request, env)
+  const webhookAdminMatch = url.pathname.match(/^\/api\/platform\/admin\/instances\/([A-Za-z0-9_-]{1,128})\/push-webhook$/)
+  if (webhookAdminMatch !== null) {
+    requireSuperAdmin(user)
+    const id = webhookAdminMatch[1]
+    if (request.method === 'GET') return jsonResponse(request, env,
+      await getWebhookConfiguration(env, user.platform_user_id, id))
+    if (request.method === 'POST') return jsonResponse(request, env,
+      await rotateWebhookConfiguration(env, user.platform_user_id, id))
+    if (request.method === 'DELETE') return jsonResponse(request, env,
+      await disableWebhookConfiguration(env, user.platform_user_id, id))
+    throw new HttpError(405, 405, '请求方法不支持')
+  }
+  if (request.method === 'POST' && url.pathname === '/v1/push/devices') {
+    return jsonResponse(request, env, await registerPushDevice(request, env, user.platform_user_id))
+  }
+  if (request.method === 'POST' && url.pathname === '/v1/push/devices/unregister') {
+    return jsonResponse(request, env, await unregisterPushDevice(request, env, user.platform_user_id))
+  }
   if (request.method === 'GET' && url.pathname === '/api/platform/instances') {
     return handleListInstances(request, env, user)
   }
@@ -1301,15 +1402,34 @@ async function route(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
-      return await route(request, env)
+      return await route(request, env, ctx)
     } catch (error) {
+      if (error instanceof PushError) {
+        return jsonResponse(request, env, null, error.status, error.status, error.message)
+      }
       if (error instanceof HttpError) {
         return jsonResponse(request, env, null, error.status, error.code, error.message)
       }
-      console.error('Unhandled platform error', error)
+      // D1/provider exceptions on push paths may contain a bound token. Never
+      // serialize their raw message, request, response or stack.
+      if (new URL(request.url).pathname.startsWith('/v1/push/') ||
+        new URL(request.url).pathname.endsWith('/push-webhook')) console.error('push_request_failed')
+      else console.error('Unhandled platform error', error)
       return jsonResponse(request, env, null, 500, 500, '平台服务暂时不可用')
     }
+  },
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    try {
+      await pollMailboxWakes(env, (event, instanceId, guard) =>
+        enqueueMailPushEvent(env, event, instanceId, Date.now(), guard))
+    } catch { console.error('push_webhook_scheduled_failed') }
+    try {
+      await pollMailboxes(env, (event, instanceId, guard) =>
+        enqueueMailPushEvent(env, event, instanceId, Date.now(), guard))
+    } catch { console.error('push_poll_scheduled_failed') }
+    try { await maintainPushOutbox(env) }
+    catch { console.error('push_scheduled_failed') }
   }
 } satisfies ExportedHandler<Env>

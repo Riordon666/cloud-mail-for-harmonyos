@@ -1,5 +1,8 @@
 ﻿import { ApiResponse, HttpClient, QueryParameter } from '../common/HttpClient'
 
+import { AdminRequestScope } from '../common/AdminRequestScope'
+import { RequestScope } from '../common/RequestScope'
+
 class UserPasswordRequest {
   userId: number
   password: string
@@ -61,6 +64,7 @@ class RoleRequest {
   sendCount: number
   accountCount: number
   sort: number
+  banEmailType: number = 0
 
   constructor(name: string, permIds: number[]) {
     this.name = name
@@ -101,7 +105,8 @@ export class AdminApi {
     return HttpClient.get(path)
   }
 
-  static async allEmails(recipient: string, sender: string, subject: string, emailId: number, size: number): Promise<ApiResponse> {
+  static async allEmails(recipient: string, sender: string, subject: string, emailId: number, size: number,
+    startTime: string = ''): Promise<ApiResponse> {
     const path: string = HttpClient.appendQuery('/allEmail/list', [
       new QueryParameter('toEmail', recipient),
       new QueryParameter('sendEmail', sender),
@@ -109,6 +114,10 @@ export class AdminApi {
       new QueryParameter('emailId', emailId.toString()),
       new QueryParameter('timeSort', '0'),
       new QueryParameter('type', ''),
+      new QueryParameter('native', '1'),
+      new QueryParameter('isDel', '0'),
+      new QueryParameter('startTime', startTime),
+      new QueryParameter('full', '0'),
       new QueryParameter('size', size.toString())
     ])
     return HttpClient.get(path)
@@ -174,8 +183,29 @@ export class AdminApi {
   }
 
   static async updateRole(roleId: number, name: string, permIds: number[]): Promise<ApiResponse> {
+    const scope: RequestScope = AdminRequestScope.capture()
+    const response: ApiResponse = await AdminApi.roles()
+    AdminRequestScope.ensureCurrent(scope)
+    const roles: RoleRequest[] = response.data as RoleRequest[]
+    if (!Array.isArray(roles)) {
+      throw new Error('Role policy unavailable')
+    }
+    const existing: RoleRequest | undefined = roles.find((role: RoleRequest) => role.roleId === roleId)
+    if (existing === undefined || !Array.isArray(existing.banEmail) || !Array.isArray(existing.availDomain) ||
+      typeof existing.sendType !== 'string' || !Number.isFinite(existing.sendCount) ||
+      !Number.isFinite(existing.accountCount) || !Number.isFinite(existing.banEmailType)) {
+      throw new Error('Role policy unavailable')
+    }
     const request: RoleRequest = new RoleRequest(name, permIds)
     request.roleId = roleId
+    request.banEmail = existing.banEmail.slice()
+    request.banEmailType = existing.banEmailType
+    request.availDomain = existing.availDomain.slice()
+    request.description = existing.description
+    request.sendType = existing.sendType
+    request.sendCount = existing.sendCount
+    request.accountCount = existing.accountCount
+    request.sort = existing.sort
     return HttpClient.put('/role/set', JSON.stringify(request))
   }
 

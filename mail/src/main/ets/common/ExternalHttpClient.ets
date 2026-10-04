@@ -1,6 +1,7 @@
 ﻿import { http } from '@kit.NetworkKit'
 
 import { ApiException, ApiResponse } from './HttpClient'
+import { DiagnosticStore } from './DiagnosticStore'
 
 export class ExternalHttpClient {
   static async get(baseUrl: string, path: string, token: string = ''): Promise<ApiResponse> {
@@ -23,6 +24,7 @@ export class ExternalHttpClient {
     token: string): Promise<ApiResponse> {
     const request: http.HttpRequest = http.createHttp()
     const url: string = ExternalHttpClient.createUrl(baseUrl, path)
+    let status: number = 0
     try {
       let response: http.HttpResponse
       if (token !== '') {
@@ -68,6 +70,7 @@ export class ExternalHttpClient {
           })
         }
       }
+      status = response.responseCode
       const content: string = response.result as string
       const headerText: string = JSON.stringify(response.header).toLowerCase()
       const isJsonResponse: boolean = headerText.includes('application/json') || headerText.includes('+json') ||
@@ -96,9 +99,12 @@ export class ExternalHttpClient {
       return apiResponse
     } catch (err) {
       if (err instanceof ApiException) {
+        DiagnosticStore.request(err.diagnosticId, 'external', method, path, status)
         throw err
       }
-      throw new ApiException(-1, '无法连接邮箱服务，请检查地址和网络', true)
+      const failure: ApiException = new ApiException(-1, '无法连接邮箱服务，请检查地址和网络', true)
+      DiagnosticStore.request(failure.diagnosticId, 'external', method, path, status, DiagnosticStore.errorCode(err))
+      throw failure
     } finally {
       request.destroy()
     }

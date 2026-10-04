@@ -107,10 +107,17 @@ export struct HuaweiAccountManagementPage {
 
             if (!this.loading || this.accounts.length > 0) {
               ListItem() {
-                Text('共 ' + this.total.toString() + ' 个华为账号')
-                  .fontSize(Constants.FONT_SIZE_SMALL)
-                  .fontColor($r('app.color.text_secondary'))
-                  .width('100%')
+                Column({ space: Constants.GAP_SMALL }) {
+                  Text('共 ' + this.total.toString() + ' 个华为账号')
+                    .fontSize(Constants.FONT_SIZE_SMALL)
+                    .fontColor($r('app.color.text_secondary'))
+                    .width('100%')
+                  Text($r('app.string.huawei_account_time_hint'))
+                    .fontSize(Constants.FONT_SIZE_CAPTION)
+                    .fontColor($r('app.color.text_tertiary'))
+                    .width('100%')
+                }
+                .alignItems(HorizontalAlign.Start)
               }
             }
 
@@ -243,7 +250,9 @@ export struct HuaweiAccountManagementPage {
             .fontColor($r('app.color.text_secondary'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text('加入时间：' + DateTimeUtils.formatUtcDateTime(item.createTime, '未知'))
+          Text(item.platformUserId < 0 ?
+            $r('app.string.huawei_legacy_binding_time', DateTimeUtils.formatUtcDateTime(item.createTime, '未知')) :
+            $r('app.string.huawei_platform_first_login', DateTimeUtils.formatUtcDateTime(item.createTime, '未知')))
             .fontSize(Constants.FONT_SIZE_CAPTION)
             .fontColor($r('app.color.text_tertiary'))
             .maxLines(1)
@@ -324,7 +333,7 @@ export struct HuaweiAccountManagementPage {
           .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text('绑定时间：' + DateTimeUtils.formatUtcDateTime(item.verifiedTime, '未知'))
+        Text($r('app.string.huawei_binding_verified_time', DateTimeUtils.formatUtcDateTime(item.verifiedTime, '未知')))
           .fontSize(Constants.FONT_SIZE_CAPTION)
           .fontColor($r('app.color.text_tertiary'))
       }

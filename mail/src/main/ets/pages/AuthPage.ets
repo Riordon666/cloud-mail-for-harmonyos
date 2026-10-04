@@ -12,6 +12,7 @@ import { LoginIdentityResult, LoginInstanceService, LoginRegistrationConfig } fr
 import { LoginInstancePicker } from '../components/LoginInstancePicker'
 import HuaweiProfileAuthorization from '../common/HuaweiProfileAuthorization'
 import { PlatformSessionService } from '../common/PlatformSessionService'
+import { DiagnosticStage, DiagnosticStore } from '../common/DiagnosticStore'
 
 enum LoginStage {
   HUAWEI_LOGIN,
@@ -53,6 +54,7 @@ export struct AuthPage {
   @State registrationCodeRequired: boolean = true
   @State minEmailPrefix: number = 1
   @State isSubmitting: boolean = false
+  @State lastLoginDiagnostic: string = ''
   private identity: LoginIdentityResult | null = null
   private pageActive: boolean = false
   private authenticationSequence: number = 0
@@ -119,6 +121,7 @@ export struct AuthPage {
             } else {
               this.RegisterCard()
             }
+            this.DiagnosticsButton()
             Blank().height(32)
           }
           .width('100%')
@@ -360,12 +363,31 @@ export struct AuthPage {
       .alignItems(VerticalAlign.Center)
       .justifyContent(FlexAlign.Center)
       .margin({ top: 18, bottom: 12 })
+
+      this.DiagnosticsButton()
     }
     .width('100%')
     .height('100%')
     .alignItems(HorizontalAlign.Center)
     .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 40, bottom: 28 })
     .blur(this.showInstancePicker ? 12 : 0)
+  }
+
+  @Builder
+  private DiagnosticsButton() {
+    Column({ space: 4 }) {
+      if (this.lastLoginDiagnostic !== '') {
+        Text(this.lastLoginDiagnostic)
+          .fontSize(Constants.FONT_SIZE_SMALL)
+          .fontColor($r('app.color.text_secondary'))
+      }
+      Button($r('app.string.diagnostics_title'), { type: ButtonType.Normal })
+        .fontSize(Constants.FONT_SIZE_SMALL)
+        .fontColor($r('app.color.text_link'))
+        .backgroundColor(Color.Transparent)
+        .enabled(!this.isSubmitting)
+        .onClick(() => { this.openDiagnostics() })
+    }
   }
 
   @Builder
@@ -667,12 +689,14 @@ export struct AuthPage {
         hilog.info(0x0000, 'CloudMailLogin', 'Profile authorization completed in %{public}d ms',
           Date.now() - profileStartedAt)
         if (error) {
+          DiagnosticStore.nativeError(DiagnosticStage.HUAWEI_PROFILE, error)
           this.loginWithHuawei(fallbackAuthorizationCode, target, operation)
           return
         }
         const response: authentication.AuthorizationWithHuaweiIDResponse =
           data as authentication.AuthorizationWithHuaweiIDResponse
         if (!response || response.state !== request.state) {
+          DiagnosticStore.record(DiagnosticStage.HUAWEI_PROFILE, -4, 'Authorization state mismatch')
           hilog.error(0x0000, 'CloudMailAuth', 'Huawei profile authorization state mismatch')
           this.loginWithHuawei(fallbackAuthorizationCode, target, operation)
           return
@@ -692,6 +716,7 @@ export struct AuthPage {
         this.loginWithHuawei(fallbackAuthorizationCode, target, operation)
       })
     } catch (error) {
+      DiagnosticStore.nativeError(DiagnosticStage.HUAWEI_PROFILE, error)
       this.loginWithHuawei(fallbackAuthorizationCode, target, operation)
     }
   }
@@ -899,34 +924,35 @@ export struct AuthPage {
   }
 
   private handleHuaweiLoginError(error: BusinessError): void {
-    hilog.error(0x0000, 'CloudMailAuth',
-      `Huawei login failed, code=${error.code}, message=${error.message}`)
     if (error.code === HuaweiLoginErrorCode.USER_CANCEL ||
       error.code === HuaweiLoginErrorCode.REQUEST_REFUSE) {
       return
     }
+    const diagnosticCode: string = DiagnosticStore.nativeError(DiagnosticStage.HUAWEI_LOGIN, error)
+    this.lastLoginDiagnostic = diagnosticCode
+    hilog.error(0x0000, 'CloudMailAuth', diagnosticCode)
     if (error.code === HuaweiLoginErrorCode.AGREEMENT_NOT_ACCEPTED) {
-      this.showToast('请先阅读并同意隐私政策')
+      this.showToast(this.resourceText($r('app.string.diagnostics_agreement_required')) + ' [' + diagnosticCode + ']')
       return
     }
     if (error.code === HuaweiLoginErrorCode.NETWORK_ERROR) {
-      this.showToast('网络连接失败，请检查网络后重试')
+      this.showToast(this.resourceText($r('app.string.diagnostics_network_failed')) + ' [' + diagnosticCode + ']')
       return
     }
     if (error.code === HuaweiLoginErrorCode.LOGIN_OUT) {
-      this.showToast('请先在设备上登录华为账号')
+      this.showToast(this.resourceText($r('app.string.diagnostics_huawei_logged_out')) + ' [' + diagnosticCode + ']')
       return
     }
     if (error.code === HuaweiLoginErrorCode.INVALID_CLIENT_OR_PROFILE) {
-      this.showToast('华为账号配置校验失败，请更新应用后重试')
+      this.showToast(this.resourceText($r('app.string.diagnostics_huawei_invalid')) + ' [' + diagnosticCode + ']')
       return
     }
     if (error.code === HuaweiLoginErrorCode.SYSTEM_SERVICE ||
       error.code === HuaweiLoginErrorCode.INTERNAL_ERROR) {
-      this.showToast('华为账号服务暂时不可用，请稍后重试')
+      this.showToast(this.resourceText($r('app.string.diagnostics_huawei_unavailable')) + ' [' + diagnosticCode + ']')
       return
     }
-    this.showToast('华为账号登录失败，请重试')
+    this.showToast(this.resourceText($r('app.string.diagnostics_huawei_failed')) + ' [' + diagnosticCode + ']')
   }
 
   private async refreshInstanceDirectory(usePreference: boolean = false): Promise<void> {
@@ -1084,11 +1110,28 @@ export struct AuthPage {
   }
 
   private showRequestError(error: Object, fallback: Resource): void {
-    this.showToast(error instanceof ApiException ? error.message : this.resourceText(fallback))
+    if (error instanceof ApiException) {
+      this.lastLoginDiagnostic = DiagnosticStore.code(DiagnosticStage.API, error.code)
+      this.showToast(error.message)
+      return
+    }
+    this.lastLoginDiagnostic = DiagnosticStore.error(DiagnosticStage.AUTH, error)
+    this.showToast(this.resourceText(fallback) + ' [' + this.lastLoginDiagnostic + ']')
+  }
+
+  private async openDiagnostics(): Promise<void> {
+    try {
+      await this.getUIContext().getRouter().pushUrl({ url: 'pages/DiagnosticsPage' })
+    } catch (err) {
+      const code: string = DiagnosticStore.error(DiagnosticStage.DIAGNOSTICS, err)
+      this.showToast(this.resourceText($r('app.string.diagnostics_open_failed')) + ' [' + code + ']')
+    }
   }
 
   private resourceText(resource: Resource): string {
-    return this.getUIContext().getHostContext()!.resourceManager.getStringSync(resource.id)
+    try {
+      return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? ''
+    } catch (err) { return '' }
   }
 
   private async openPrivacyPolicy(): Promise<void> {

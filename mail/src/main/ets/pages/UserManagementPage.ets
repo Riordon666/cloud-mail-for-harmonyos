@@ -3,7 +3,8 @@ import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
 import Constants from '../common/Constants'
 import { LengthMetrics } from '@kit.ArkUI'
-import { AdminResult, AdminRole, AdminService, AdminUser } from '../common/AdminService'
+import { AdminResult, AdminRole, AdminService, AdminUser, AdminUserPage } from '../common/AdminService'
+import { AdminRequestGate, AdminRequestTicket } from '../common/AdminRequestScope'
 import { EmptyState } from '../components/EmptyState'
 import { SessionService } from '../common/SessionService'
 
@@ -12,11 +13,15 @@ export struct UserManagementPage {
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('adminUserRevision') @Watch('onUserRevision') userRevision: number = 0
+  @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
+  @StorageLink('adminRoleRevision') @Watch('onRoleRevision') roleRevision: number = 0
   @State userList: AdminUser[] = []
   @State roleList: AdminRole[] = []
   @State keyword: string = ''
   @State statusFilter: string = '全部'
   @State currentPage: number = 1
+  @State totalUsers: number = 0
+  @State isLoading: boolean = false
   @State showUserDialog: boolean = false
   @State isEditing: boolean = false
   @State editingUserId: number = 0
@@ -26,15 +31,43 @@ export struct UserManagementPage {
   @State selectedStatus: string = '正常'
   @State deleteUserId: number = 0
   @State deleteUserEmail: string = ''
-  private readonly pageSize: number = 5
+  private readonly pageSize: number = 20
+  private requestGate: AdminRequestGate = new AdminRequestGate()
+  private searchTimer: number = -1
+  private visible: boolean = false
   private toast: PromptAction = this.getUIContext().getPromptAction()
 
   aboutToAppear(): void {
+    this.visible = true
     AdminService.initialize()
     this.refreshData()
   }
 
+  aboutToDisappear(): void {
+    this.visible = false
+    this.requestGate.cancel()
+    clearTimeout(this.searchTimer)
+  }
+
+  private onSessionChanged(): void {
+    this.requestGate.cancel()
+    this.userList = []
+    this.roleList = []
+    this.totalUsers = 0
+    this.currentPage = 1
+    this.closeUserDialog()
+    this.closeDeleteDialog()
+    if (this.visible) {
+      this.refreshData()
+    }
+  }
+
   private onUserRevision(): void {
+    this.refreshData()
+  }
+
+  private onRoleRevision(): void {
+    this.roleList = []
     this.refreshData()
   }
 
@@ -71,7 +104,7 @@ export struct UserManagementPage {
               }
               .width('100%')
 
-              TextInput({ placeholder: '搜索邮箱账号', text: this.keyword })
+              TextInput({ placeholder: $r('app.string.admin_user_search_prefix'), text: this.keyword })
                 .height(46)
                 .fontColor($r('app.color.text_primary'))
                 .placeholderColor($r('app.color.text_tertiary'))
@@ -82,11 +115,15 @@ export struct UserManagementPage {
                 .onChange((value: string) => {
                   this.keyword = value
                   this.currentPage = 1
+                  this.scheduleSearch()
                 })
 
               this.StatusFilters()
 
-              if (this.getFilteredUsers().length === 0) {
+              if (this.isLoading) {
+                Text($r('app.string.admin_loading'))
+                  .fontColor($r('app.color.text_secondary'))
+              } else if (this.getFilteredUsers().length === 0) {
                 EmptyState({ icon: $r('sys.symbol.person'), message: '没有匹配的用户', iconSize: 40 })
                   .height(220)
               } else {
@@ -174,6 +211,7 @@ export struct UserManagementPage {
       .onClick(() => {
         this.statusFilter = label
         this.currentPage = 1
+        this.refreshData()
       })
   }
 
@@ -247,11 +285,11 @@ export struct UserManagementPage {
     Row() {
       Button('上一页', { type: ButtonType.Normal, stateEffect: true })
         .height(36)
-        .enabled(this.currentPage > 1)
+        .enabled(!this.isLoading && this.currentPage > 1)
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.primary'))
         .backgroundColor($r('app.color.card'))
-        .onClick(() => { this.currentPage -= 1 })
+        .onClick(() => { this.currentPage -= 1; this.refreshData() })
       Blank()
       Text(this.currentPage.toString() + ' / ' + this.getPageCount().toString() + ' 页')
         .fontSize(Constants.FONT_SIZE_SMALL)
@@ -259,11 +297,11 @@ export struct UserManagementPage {
       Blank()
       Button('下一页', { type: ButtonType.Normal, stateEffect: true })
         .height(36)
-        .enabled(this.currentPage < this.getPageCount())
+        .enabled(!this.isLoading && this.currentPage < this.getPageCount())
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.primary'))
         .backgroundColor($r('app.color.card'))
-        .onClick(() => { this.currentPage += 1 })
+        .onClick(() => { this.currentPage += 1; this.refreshData() })
     }
     .width('100%')
     .margin({ top: 4 })
@@ -424,52 +462,58 @@ export struct UserManagementPage {
   }
 
   private async refreshData(): Promise<void> {
+    clearTimeout(this.searchTimer)
+    if (!this.visible || this.authRole !== 'admin') {
+      return
+    }
+    const ticket: AdminRequestTicket = this.requestGate.start()
+    this.isLoading = true
+    this.userList = []
     try {
-      this.userList = await AdminService.getUsers()
-      this.roleList = await AdminService.getRoles()
+      const page: AdminUserPage = await AdminService.getUsers(this.keyword, this.statusFilter, this.currentPage, this.pageSize)
+      if (!this.requestGate.isCurrent(ticket)) {
+        return
+      }
+      const roles: AdminRole[] = this.roleList.length === 0 ? await AdminService.getRoles() : this.roleList
+      if (!this.requestGate.isCurrent(ticket)) {
+        return
+      }
+      this.userList = page.list
+      this.totalUsers = page.total
+      this.roleList = roles
       if (this.currentPage > this.getPageCount()) {
         this.currentPage = this.getPageCount()
+        this.refreshData()
       }
     } catch (err) {
-      this.showToast('加载用户数据失败')
+      if (this.requestGate.isCurrent(ticket)) {
+        this.showToast('加载用户数据失败')
+      }
+    } finally {
+      if (this.requestGate.isCurrent(ticket)) {
+        this.isLoading = false
+      }
     }
+  }
+
+  private scheduleSearch(): void {
+    this.requestGate.cancel()
+    clearTimeout(this.searchTimer)
+    this.userList = []
+    this.isLoading = true
+    this.searchTimer = setTimeout(() => { this.refreshData() }, 300)
   }
 
   private getFilteredUsers(): AdminUser[] {
-    const result: AdminUser[] = []
-    const normalizedKeyword: string = this.keyword.trim().toLowerCase()
-    for (let i = 0; i < this.userList.length; i++) {
-      const user: AdminUser = this.userList[i]
-      if (normalizedKeyword !== '' && user.email.toLowerCase().indexOf(normalizedKeyword) < 0) {
-        continue
-      }
-      if (this.statusFilter === '已删除' && !user.deleted) {
-        continue
-      }
-      if (this.statusFilter === '正常' && (user.deleted || user.status !== '正常')) {
-        continue
-      }
-      if (this.statusFilter === '禁用' && (user.deleted || user.status !== '禁用')) {
-        continue
-      }
-      result.push(user)
-    }
-    return result
+    return this.userList
   }
 
   private getPagedUsers(): AdminUser[] {
-    const filtered: AdminUser[] = this.getFilteredUsers()
-    const result: AdminUser[] = []
-    const start: number = (this.currentPage - 1) * this.pageSize
-    const end: number = Math.min(start + this.pageSize, filtered.length)
-    for (let i = start; i < end; i++) {
-      result.push(filtered[i])
-    }
-    return result
+    return this.userList
   }
 
   private getPageCount(): number {
-    const count: number = Math.ceil(this.getFilteredUsers().length / this.pageSize)
+    const count: number = Math.ceil(this.totalUsers / this.pageSize)
     return count < 1 ? 1 : count
   }
 
@@ -588,7 +632,7 @@ export struct UserManagementPage {
         return this.roleList[i].id
       }
     }
-    return 'user'
+    return this.roleList.length > 0 ? this.roleList[0].id : ''
   }
 
   private isValidPrefix(value: string): boolean {

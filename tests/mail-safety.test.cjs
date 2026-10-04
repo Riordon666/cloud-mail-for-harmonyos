@@ -47,6 +47,7 @@ function harness() {
   const counts = [];
   let payload = { list: [] };
   let capabilities = { summaryDetail: false, purposeAddresses: false };
+  let readResult = () => Promise.resolve();
   class ApiException extends Error { constructor(code, message, retryable) { super(message); this.code = code; this.retryable = retryable; } }
   const models = load('common/MailModels.ets');
   const cache = load('common/MailDetailCache.ets', { './MailModels': models });
@@ -56,6 +57,7 @@ function harness() {
       list: async (...args) => { calls.push(['list', ...args]); return { code: 200, data: payload }; },
       listStarred: async (...args) => { calls.push(['star', ...args]); return { code: 200, data: payload }; },
       detail: async id => { calls.push(['detail', id]); return { code: 200, data: payload }; },
+      markRead: async ids => { calls.push(['read', ...ids]); return await readResult(); },
       send: async json => { calls.push(['send', JSON.parse(json)]); return { code: 200 }; }
     } },
     './MailModels': models,
@@ -72,6 +74,7 @@ function harness() {
     } }
   }, { AppStorage: { get: key => storage.get(key), set: (key, value) => storage.set(key, value) } });
   return { MailService, models, storage, scope, calls, counts,
+    setReadResult: value => { readResult = value; },
     setPayload: value => { payload = value; }, setCapabilities: value => { capabilities = value; } };
 }
 function rows(start, count) {
@@ -124,6 +127,63 @@ test('unsupported CC/BCC is never silently discarded on send', async () => {
   const h = harness();
   await assert.rejects(() => h.MailService.send('to@example.com', 'cc@example.com', '', 's', 'body', '', 0, []));
   assert.equal(h.calls.length, 0);
+});
+
+test('all recipient separators are normalized and repeated addresses deduplicated', async () => {
+  const h = harness();
+  await h.MailService.send('a@example.com；b@example.com;c@example.com，d@example.com，e@example.com\nf@example.com,a@example.com', '', '', 's', 'body', '', 0, []);
+  assert.deepEqual(Array.from(h.calls[0][1].receiveEmail), ['a@example.com','b@example.com','c@example.com','d@example.com','e@example.com','f@example.com']);
+});
+
+test('one invalid recipient prevents the entire send, not just that recipient', async () => {
+  for (const bad of ['broken', 'bad@', '@example.com', 'a b@example.com', 'a@example.com<bad>']) {
+    const h = harness();
+    await assert.rejects(h.MailService.send('good@example.com,' + bad, '', '', 's', 'body', '', 0, []), /地址格式/);
+    assert.equal(h.calls.length, 0);
+  }
+});
+
+test('plain text is preserved while the HTML part escapes markup and preserves line breaks', async () => {
+  const h = harness(); const body = '<script>alert(1)</script> & text\r\nnext\nend';
+  await h.MailService.send('a@example.com', '', '', 's', body, '', 0, []);
+  const sent = h.calls[0][1]; assert.equal(sent.text, body);
+  assert.match(sent.content, /&lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; text<br>next<br>end/);
+  assert.equal(sent.content.includes('<script>'), false);
+});
+
+test('Cloud Mail 3.3 sent recipients preserve every address; older formats still work', async () => {
+  for (const value of [JSON.stringify([{address:'one@example.com',name:'One'},{address:'two@example.com',name:''}]), JSON.stringify(['one@example.com','two@example.com'])]) {
+    const h = harness(); const remote = rows(10, 1)[0]; remote.type = 1; remote.toEmail = ''; remote.recipient = value;
+    h.setPayload({list:[remote]}); const item = (await h.MailService.loadSent())[0];
+    assert.equal(item.toEmail, 'one@example.com, two@example.com');
+    assert.equal(item.email, item.toEmail); assert.equal(item.name, item.toEmail);
+  }
+  for (const value of [null, '', '{bad', '{}', 'null', '[null,5,{}]']) {
+    const h = harness(); const remote = rows(10, 1)[0]; remote.recipient = value;
+    h.setPayload({list:[remote]}); assert.equal((await h.MailService.loadInbox())[0].toEmail, remote.toEmail);
+  }
+});
+
+test('opened received mail syncs read state only after complete detail is available', async () => {
+  const h = harness(); h.setPayload({list:rows(20,1)}); const item = (await h.MailService.loadInbox())[0]; h.calls.length = 0;
+  const summary = item.copy(); summary.detailLoaded = false;
+  assert.equal((await h.MailService.markOpenedRead(summary)).unread, true); assert.equal(h.calls.length, 0);
+  const read = await h.MailService.markOpenedRead(item);
+  assert.equal(read.unread, false); assert.equal(item.unread, true); assert.deepEqual(h.calls, [['read',20]]);
+  assert.equal(h.storage.get('mailRevision'), 1);
+  await h.MailService.markOpenedRead(read); const sent = item.copy(); sent.type = 1; await h.MailService.markOpenedRead(sent);
+  assert.equal(h.calls.length, 1);
+});
+
+test('failed or stale read acknowledgments never claim read success in another session', async () => {
+  const h = harness(); h.setPayload({list:rows(20,1)}); const item = (await h.MailService.loadInbox())[0]; h.calls.length = 0;
+  h.setReadResult(async () => { throw new Error('network'); });
+  await assert.rejects(h.MailService.markOpenedRead(item)); assert.equal(item.unread, true); assert.equal(h.storage.get('mailRevision'),0);
+  let finish; h.setReadResult(() => new Promise(resolve => { finish = resolve; }));
+  const pending = h.MailService.markOpenedRead(item); h.scope.id = 'other'; finish();
+  await assert.rejects(pending, /已切换/); assert.equal(h.storage.get('mailRevision'),0);
+  await assert.rejects(h.MailService.markOpenedRead(item), /已切换/);
+  assert.equal(h.calls.length,2);
 });
 
 test('summary-capable instances request brief lists and tolerate omitted attachment/header fields', async () => {
