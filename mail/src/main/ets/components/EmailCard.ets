@@ -1,6 +1,7 @@
 ﻿import Constants from '../common/Constants'
 import { AvatarBar } from './AvatarBar'
 import { VerificationCodeCard } from './VerificationCodeCard'
+import { MailAccessibilityModifier } from '../common/Api26UiModifiers'
 
 @Component
 export struct EmailCard {
@@ -11,6 +12,9 @@ export struct EmailCard {
   @Prop status: string = ''
   @Prop verificationCode: string = ''
   onCardClick?: () => void
+  @Prop starred: boolean = false
+  onMarkRead?: () => void
+  onToggleStar?: () => void
 
   build() {
     Column() {
@@ -68,6 +72,10 @@ export struct EmailCard {
       .width('100%')
       .padding({ top: 14, bottom: 14, left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
       .borderRadius(Constants.RADIUS_CARD)
+      .accessibilityGroup(true)
+      .accessibilityStateDescription(this.unread ? $r('app.string.mail_accessibility_unread') :
+        $r('app.string.mail_accessibility_read'))
+      .attributeModifier(new MailAccessibilityModifier(this.unread, this.starred, this.onMarkRead, this.onToggleStar))
       .onClick(() => {
         if (this.onCardClick) { this.onCardClick() }
       })

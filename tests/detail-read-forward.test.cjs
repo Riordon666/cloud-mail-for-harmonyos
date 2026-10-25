@@ -5,6 +5,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('../cloud-control-worker/node_modules/typescript');
 const source = fs.readFileSync(path.join(__dirname, '../mail/src/main/ets/pages/DetailPage.ets'), 'utf8');
+const textModule={exports:{}};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname,'../mail/src/main/ets/common/MailBodyText.ets'),'utf8'),{
+  compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}}).outputText,{exports:textModule.exports});
 
 // Run the actual page event handlers without pretending the Node harness renders ArkUI.
 function method(start, next) {
@@ -21,7 +24,7 @@ function harness() {
   }).outputText;
   const output = {};
   class ApiException extends Error {}
-  vm.runInNewContext(code, {exports:output, ApiException, $r:key=>({id:key}),
+  vm.runInNewContext(code, {exports:output, ApiException, MailBodyText:textModule.exports.MailBodyText, $r:key=>({id:key}),
     MailService:{loadDetail: async target => detailImpl ? detailImpl(target) : {...target,detailLoaded:true},
       markOpenedRead:async target => {events.push(['read',target.id]); return readImpl ? readImpl(target) : {...target,unread:false}; }},
     ComposeParams:class {constructor(to,cc,bcc,subject,body,type,id){Object.assign(this,{to,subject,body,type,id});}}
@@ -31,7 +34,7 @@ function harness() {
     pathStack:{pushPathByName:(name,params)=>events.push(['navigate',name,params])},
     toast:{showDialog:async()=>{events.push(['confirm']); return {index:selected};}},
     isOriginalSession:()=>active, requireCompleteDetail:()=>active && page.email.detailLoaded,
-    loadMailContent:()=>{}, setComposeOrigin:()=>{},
+    loadMailContent:()=>{}, updateImageConsent:()=>{}, setComposeOrigin:()=>{},
     getUIContext:()=>({getHostContext:()=>({resourceManager:{getStringSync:id=>id}})}),
     showToast:text=>events.push(['toast',text]), showRequestError:()=>events.push(['error'])});
   return {page,events,item,setActive:v=>{active=v;},setAnswer:v=>{selected=v;},
@@ -81,4 +84,9 @@ test('forward confirmation cannot navigate after account change or another activ
 });
 test('mail without attachments forwards directly', async () => {
   const h=harness(); await h.page.forwardEmail(); assert.equal(h.events.length,1); assert.equal(h.events[0][0],'navigate');
+});
+
+test('HTML-only mail is converted before filling the plain-text forward composer',async()=>{
+  const h=harness();h.page.email.body='<p>Hello <b>reader</b></p>';h.page.email.htmlContent=h.page.email.body;
+  await h.page.forwardEmail();assert.equal(h.events.at(-1)[2].body,'Hello reader');
 });

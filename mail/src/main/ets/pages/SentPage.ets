@@ -1,6 +1,8 @@
 ﻿import Constants from '../common/Constants'
 import { ApiException } from '../common/HttpClient'
+import { MailScrollGestureModifier } from '../common/Api26UiModifiers'
 import { MailDetailParams, MailItem } from '../common/MailModels'
+import { MailNavigation } from '../common/MailNavigation'
 import { MailHistoryKind, MailHistoryLoader } from '../common/MailHistoryLoader'
 import { MailListDataSource } from '../common/MailListDataSource'
 import { PromptAction } from '@kit.ArkUI'
@@ -12,10 +14,14 @@ import { MailHistoryFooter } from '../components/MailHistoryFooter'
 export struct SentPage {
   scroller: Scroller = new Scroller()
   @Prop topContentInset: number = Constants.TITLE_BAR_HEIGHT_MINI
+  @Prop @Watch('onVisibilityChanged') isVisible: boolean = true
   private dataSource: MailListDataSource = new MailListDataSource()
   private history: MailHistoryLoader = new MailHistoryLoader(MailHistoryKind.Sent)
   private operation: number = 0
   private active: boolean = false
+  private loaded: boolean = false
+  private dirty: boolean = true
+  private lastRevision: number = 0
   private pathStack: NavPathStack = AppStorage.get('appPathStack') as NavPathStack
   private toast: PromptAction = this.getUIContext().getPromptAction()
   @StorageLink('mailRevision') @Watch('onMailRevision') mailRevision: number = 0
@@ -31,7 +37,8 @@ export struct SentPage {
 
   aboutToAppear(): void {
     this.active = true
-    this.loadSentEmails()
+    this.lastRevision = (AppStorage.get('mailRevision') as number) || 0
+    if (this.isVisible) { this.loadSentEmails() }
   }
 
   aboutToDisappear(): void {
@@ -42,17 +49,66 @@ export struct SentPage {
 
   private onSessionChanged(): void {
     if (this.active) {
+      this.loaded = false
+      this.dirty = true
+      this.operation++
+      this.history.cancel()
       this.sentList = []
       this.dataSource.setData([])
-      this.loadSentEmails()
+      if (this.isVisible) { this.loadSentEmails() }
     }
   }
 
   private onMailRevision(): void {
-    if (this.active) { this.loadSentEmails(false) }
+    if (!this.active) { return }
+    if (!this.isVisible) { this.dirty = true; return }
+    if (!this.loaded) { return }
+    const refresh: boolean = this.history.applyChangesAfter(this.lastRevision)
+    this.lastRevision = this.mailRevision
+    this.syncHistory()
+    if (refresh) { this.refreshChanged() }
+  }
+
+  private onVisibilityChanged(): void {
+    if (!this.active) { return }
+    if (!this.isVisible) {
+      if (this.isLoading || this.loadingMore) { this.dirty = true }
+      this.operation++
+      this.history.cancel()
+      this.isLoading = false
+      this.loadingMore = false
+      this.refreshing = false
+      this.refreshStatus = RefreshStatus.Inactive
+    } else if (!this.loaded) {
+      this.loadSentEmails()
+    } else {
+      const refresh: boolean = this.history.applyChangesAfter(this.lastRevision)
+      this.lastRevision = this.mailRevision
+      this.syncHistory()
+      if (this.dirty || refresh) { this.refreshChanged() }
+    }
+  }
+
+  private async refreshChanged(): Promise<void> {
+    const operation: number = ++this.operation
+    const scope: string = MailHistoryLoader.sessionKey()
+    this.loadingMore = true
+    this.dirty = false
+    this.loadFailed = false
+    try {
+      if (await this.history.refreshHead() && this.isCurrent(operation, scope)) {
+        this.lastRevision = this.mailRevision
+        this.syncHistory()
+      }
+    } catch (err) {
+      if (this.isCurrent(operation, scope)) { this.dirty = true; this.loadFailed = true }
+    } finally {
+      if (this.isCurrent(operation, scope)) { this.loadingMore = false }
+    }
   }
 
   private async loadSentEmails(showLoading: boolean = true): Promise<void> {
+    if (!this.isVisible) { this.dirty = true; return }
     this.history.reset()
     this.hasMore = true
     this.stalled = false
@@ -66,6 +122,9 @@ export struct SentPage {
     try {
       if (await this.history.loadNext() && this.isCurrent(operation, scope)) {
         this.syncHistory()
+        this.loaded = true
+        this.dirty = false
+        this.lastRevision = this.mailRevision
       }
     } catch (err) {
       if (this.isCurrent(operation, scope)) {
@@ -82,7 +141,8 @@ export struct SentPage {
   }
 
   private async loadMore(): Promise<void> {
-    if (this.isLoading || this.loadingMore || !this.hasMore) { return }
+    if (this.dirty && this.isVisible && this.active && !this.loadingMore) { await this.refreshChanged(); return }
+    if (!this.isVisible || !this.active || this.isLoading || this.loadingMore || !this.hasMore) { return }
     const operation: number = this.operation
     const scope: string = MailHistoryLoader.sessionKey()
     this.loadingMore = true
@@ -102,7 +162,7 @@ export struct SentPage {
   }
 
   private isCurrent(operation: number, scope: string): boolean {
-    return this.active && operation === this.operation && scope === MailHistoryLoader.sessionKey()
+    return this.active && this.isVisible && operation === this.operation && scope === MailHistoryLoader.sessionKey()
   }
 
   private syncHistory(): void {
@@ -114,7 +174,7 @@ export struct SentPage {
 
   private openDetail(item: MailItem, index: number): void {
     const params: MailDetailParams = new MailDetailParams(item, this.sentList, index)
-    this.pathStack.pushPathByName('DetailPage', params)
+    MailNavigation.openDetail(this.pathStack, params)
   }
 
   private showRequestError(err: Error): void {
@@ -186,8 +246,10 @@ export struct SentPage {
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Off)
+        .attributeModifier(new MailScrollGestureModifier())
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
+        .maintainVisibleContentPosition(true)
         .onReachEnd(() => { if (!this.loadFailed) { this.loadMore() } })
         }
         .width('100%')

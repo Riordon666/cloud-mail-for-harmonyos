@@ -1,5 +1,8 @@
 ﻿import { ApiException, ApiResponse, HttpClient } from './HttpClient'
 
+import { AdminRequestScope } from './AdminRequestScope'
+import { RequestScope } from './RequestScope'
+
 class SystemSettingPayload {
   title: string = '云笺集'
   register: number = 0
@@ -43,7 +46,9 @@ export class SystemSettingsService {
   }
 
   static async getSettings(): Promise<SystemSettings> {
+    const scope: RequestScope = AdminRequestScope.capture()
     const response: ApiResponse = await HttpClient.get('/setting/query')
+    AdminRequestScope.ensureCurrent(scope)
     if (response.data === null) {
       throw new ApiException(-1, '服务器未返回系统设置', false)
     }
@@ -56,9 +61,11 @@ export class SystemSettingsService {
   }
 
   static async save(settings: SystemSettings): Promise<void> {
+    const scope: RequestScope = AdminRequestScope.capture()
     const request: SystemSettingRequest = new SystemSettingRequest(settings.siteTitle, settings.registrationEnabled,
       settings.addEmailEnabled, settings.manyEmailEnabled)
     await HttpClient.put('/setting/set', JSON.stringify(request))
+    AdminRequestScope.ensureCurrent(scope)
     SystemSettingsService.settings = new SystemSettings(settings.siteTitle, settings.registrationEnabled,
       settings.addEmailEnabled, settings.manyEmailEnabled)
     SystemSettingsService.publishSettings()

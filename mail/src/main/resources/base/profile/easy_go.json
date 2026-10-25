@@ -1,0 +1,32 @@
+{
+  "common": {
+    "displayModeOptions": {
+      "wideWindowMode": "navigationSplit",
+      "squareWindowMode": "navigationSplit",
+      "navigationSplitOptions": {
+        "homePage": "navBar",
+        "homeNavigationId": "cloudmail-main-navigation",
+        "mode": 1,
+        "wideSplit": { "ratio": "1 | 2" },
+        "squareSplit": { "ratio": "1 | 1" },
+        "enableReducedContainerSize": true,
+        "drawableRectHook": true,
+        "disablePlaceholder": true,
+        "fullScreenPages": [
+          "ComposePage",
+          "DiagnosticsPage",
+          "AccountsPage",
+          "SystemSettingsPage",
+          "UserManagementPage",
+          "GlobalMailPage",
+          "RoleManagementPage",
+          "AnalyticsPage",
+          "RegistrationCodePage",
+          "HuaweiAccountManagementPage",
+          "InstanceManagementPage",
+          "NotFoundPage"
+        ]
+      }
+    }
+  }
+}

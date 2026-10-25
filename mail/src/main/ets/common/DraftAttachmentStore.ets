@@ -10,6 +10,7 @@ export class DraftAttachment {
 }
 
 export class DraftAttachmentStore {
+  static readonly MAX_TOTAL_BYTES: number = 20 * 1024 * 1024
   private static directory: string = ''
   private static sequence: number = 0
 
@@ -20,7 +21,11 @@ export class DraftAttachmentStore {
     }
   }
 
-  static async importUri(uri: string): Promise<DraftAttachment> {
+  static totalBytes(items: DraftAttachment[]): number {
+    return items.reduce((total: number, item: DraftAttachment) => total + Math.max(0, item.size), 0)
+  }
+
+  static async importUri(uri: string, remainingBytes: number = DraftAttachmentStore.MAX_TOTAL_BYTES): Promise<DraftAttachment> {
     let source: fileIo.File | null = null
     let destination: fileIo.File | null = null
     const attachment: DraftAttachment = new DraftAttachment()
@@ -29,9 +34,11 @@ export class DraftAttachmentStore {
     try {
       source = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY)
       const stat: fileIo.Stat = await fileIo.stat(source.fd)
+      if (stat.size === 0) { throw new Error('ATTACHMENT_EMPTY') }
       if (stat.size > 10 * 1024 * 1024) {
         throw new Error('ATTACHMENT_TOO_LARGE')
       }
+      if (stat.size > remainingBytes) { throw new Error('ATTACHMENTS_TOTAL_TOO_LARGE') }
       destination = await fileIo.open(target, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)
       await fileIo.copyFile(source.fd, destination.fd)
       await fileIo.fsync(destination.fd)
@@ -52,13 +59,18 @@ export class DraftAttachmentStore {
   }
 
   static async readForSending(items: DraftAttachment[]): Promise<MailAttachment[]> {
+    if (items.length > 10 || DraftAttachmentStore.totalBytes(items) > DraftAttachmentStore.MAX_TOTAL_BYTES) {
+      throw new Error('ATTACHMENTS_TOTAL_TOO_LARGE')
+    }
     const result: MailAttachment[] = []
     for (let index = 0; index < items.length; index++) {
       const item: DraftAttachment = items[index]
+      if (item.size === 0) { throw new Error('ATTACHMENT_EMPTY') }
       let file: fileIo.File | null = null
       try {
         file = await fileIo.open(DraftAttachmentStore.path(item.storageName), fileIo.OpenMode.READ_ONLY)
         const stat: fileIo.Stat = await fileIo.stat(file.fd)
+        if (stat.size === 0) { throw new Error('ATTACHMENT_EMPTY') }
         if (stat.size !== item.size || stat.size > 10 * 1024 * 1024) {
           throw new Error('Attachment changed')
         }

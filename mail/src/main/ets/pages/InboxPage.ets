@@ -1,21 +1,27 @@
 ﻿import Constants from '../common/Constants'
 import { ApiException } from '../common/HttpClient'
 import { MailDetailParams, MailItem } from '../common/MailModels'
+import { MailNavigation } from '../common/MailNavigation'
 import { MailService } from '../common/MailService'
 import { MailHistoryKind, MailHistoryLoader } from '../common/MailHistoryLoader'
 import { MailListDataSource } from '../common/MailListDataSource'
 import { PromptAction } from '@kit.ArkUI'
 import { EmailCard } from '../components/EmailCard'
+import { MailScrollGestureModifier } from '../common/Api26UiModifiers'
 
 @Component
 export struct InboxPage {
   scroller: Scroller = new Scroller()
   @Prop topContentInset: number = Constants.INBOX_TOP_CONTENT_INSET
+  @Prop @Watch('onVisibilityChanged') isVisible: boolean = true
   private dataSource: MailListDataSource = new MailListDataSource()
   private history: MailHistoryLoader = new MailHistoryLoader(MailHistoryKind.Inbox)
   private operation: number = 0
   private searchTimer: number = -1
   private active: boolean = false
+  private loaded: boolean = false
+  private dirty: boolean = true
+  private lastRevision: number = 0
   @StorageLink('mailRevision') @Watch('onMailRevision') mailRevision: number = 0
   @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
   @Link @Watch('onSearchTextUpdated') searchText: string
@@ -29,14 +35,14 @@ export struct InboxPage {
   @State searchKeyword: string = ''
   @State loadFailed: boolean = false
   @State searchStalled: boolean = false
-  @State refreshKey: number = 0
   private pathStack: NavPathStack = AppStorage.get('appPathStack') as NavPathStack
   private toast: PromptAction = this.getUIContext().getPromptAction()
 
   aboutToAppear(): void {
     this.active = true
     this.searchKeyword = this.searchText.trim().toLowerCase()
-    this.loadEmails()
+    this.lastRevision = (AppStorage.get('mailRevision') as number) || 0
+    if (this.isVisible) { this.loadEmails() }
   }
 
   aboutToDisappear(): void {
@@ -50,15 +56,56 @@ export struct InboxPage {
 
   private onSessionChanged(): void {
     if (this.active) {
+      this.loaded = false
+      this.dirty = true
+      this.cancelSearch()
       this.emailList = []
       this.syncVisibleData()
-      this.loadEmails()
+      if (this.isVisible) { this.loadEmails() }
     }
   }
 
   private onMailRevision(): void {
-    if (this.active) {
-      this.loadEmails(false)
+    if (!this.active) { return }
+    if (!this.isVisible) { this.dirty = true; return }
+    if (!this.loaded) { return }
+    const refresh: boolean = this.history.applyChangesAfter(this.lastRevision)
+    this.lastRevision = this.mailRevision
+    this.syncHistory()
+    if (refresh) { this.refreshChanged() }
+  }
+
+  private onVisibilityChanged(): void {
+    if (!this.active) { return }
+    if (!this.isVisible) {
+      if (this.isLoading || this.isLoadingMore || this.isSearching) { this.dirty = true }
+      this.cancelSearch()
+    } else if (!this.loaded) {
+      this.loadEmails()
+    } else {
+      const refresh: boolean = this.history.applyChangesAfter(this.lastRevision)
+      this.lastRevision = this.mailRevision
+      this.syncHistory()
+      if (this.dirty || refresh) { this.refreshChanged() }
+    }
+  }
+
+  private async refreshChanged(): Promise<void> {
+    this.cancelSearch()
+    const operation: number = ++this.operation
+    const scope: string = MailHistoryLoader.sessionKey()
+    this.isLoadingMore = true
+    this.dirty = false
+    this.loadFailed = false
+    try {
+      if (await this.history.refreshHead() && this.isCurrent(operation, scope)) {
+        this.lastRevision = this.mailRevision
+        this.syncHistory()
+      }
+    } catch (err) {
+      if (this.isCurrent(operation, scope)) { this.dirty = true; this.loadFailed = true }
+    } finally {
+      if (this.isCurrent(operation, scope)) { this.isLoadingMore = false }
     }
   }
 
@@ -66,17 +113,18 @@ export struct InboxPage {
     this.cancelSearch()
     this.searchKeyword = this.searchText.trim().toLowerCase()
     this.syncVisibleData()
-    if (this.searchKeyword !== '' && this.active) {
+    if (this.searchKeyword !== '' && this.active && this.isVisible) {
       this.searchTimer = setTimeout(() => {
         this.searchTimer = -1
         this.loadEmails()
       }, 350)
-    } else if (this.active) {
+    } else if (this.active && this.isVisible) {
       this.loadEmails()
     }
   }
 
   private async loadEmails(showLoading: boolean = true, showSuccess: boolean = false): Promise<void> {
+    if (!this.isVisible) { this.dirty = true; return }
     this.cancelSearch()
     this.history.reset(this.searchKeyword !== '')
     this.hasMore = true
@@ -93,6 +141,9 @@ export struct InboxPage {
         return
       }
       this.syncHistory()
+      this.loaded = true
+      this.dirty = false
+      this.lastRevision = this.mailRevision
       if (showSuccess) {
         this.showToast('邮件已刷新')
       }
@@ -114,7 +165,8 @@ export struct InboxPage {
   }
 
   private async loadMoreEmails(): Promise<void> {
-    if (this.isLoading || this.isLoadingMore || this.isSearching || !this.hasMore || this.searchKeyword !== '') {
+    if (this.dirty && this.isVisible && this.active && !this.isLoadingMore) { await this.refreshChanged(); return }
+    if (!this.isVisible || !this.active || this.isLoading || this.isLoadingMore || this.isSearching || !this.hasMore || this.searchKeyword !== '') {
       return
     }
     const operation: number = this.operation
@@ -138,7 +190,7 @@ export struct InboxPage {
   }
 
   private async searchHistory(): Promise<void> {
-    if (this.isSearching || this.searchKeyword === '' || !this.active || !this.history.hasMore) {
+    if (!this.isVisible || this.isSearching || this.searchKeyword === '' || !this.active || !this.history.hasMore) {
       return
     }
     const operation: number = this.operation
@@ -180,7 +232,7 @@ export struct InboxPage {
   }
 
   private isCurrent(operation: number, scope: string): boolean {
-    return this.active && operation === this.operation && scope === MailHistoryLoader.sessionKey()
+    return this.active && this.isVisible && operation === this.operation && scope === MailHistoryLoader.sessionKey()
   }
 
   private syncHistory(): void {
@@ -255,7 +307,7 @@ export struct InboxPage {
   private openDetail(item: MailItem, index: number): void {
     const filtered: MailItem[] = this.getFiltered()
     const params: MailDetailParams = new MailDetailParams(item, filtered, index)
-    this.pathStack.pushPathByName('DetailPage', params)
+    MailNavigation.openDetail(this.pathStack, params)
   }
 
   private replaceUnread(id: number, unread: boolean): void {
@@ -271,7 +323,6 @@ export struct InboxPage {
     this.emailList = result
     this.history.replaceItems(result)
     this.syncVisibleData()
-    this.refreshKey++
   }
 
   private replaceStarred(id: number, starred: boolean): void {
@@ -287,7 +338,6 @@ export struct InboxPage {
     this.emailList = result
     this.history.replaceItems(result)
     this.syncVisibleData()
-    this.refreshKey++
   }
 
   private showRequestError(err: Error): void {
@@ -431,6 +481,7 @@ export struct InboxPage {
           .width('100%')
           .height('100%')
           .scrollBar(BarState.Off)
+          .attributeModifier(new MailScrollGestureModifier())
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
         }
@@ -453,6 +504,9 @@ export struct InboxPage {
                 subject: item.subject,
                 time: item.time,
                 unread: item.unread,
+                starred: item.starred,
+                onMarkRead: () => { this.markAsRead(item.id) },
+                onToggleStar: () => { this.toggleStar(item.id, item.starred) },
                 verificationCode: item.verificationCode,
                 onCardClick: () => { this.openDetail(item, index) }
               })
@@ -464,7 +518,7 @@ export struct InboxPage {
               },
               edgeEffect: SwipeEdgeEffect.Spring
             })
-          }, (item: MailItem): string => item.id.toString() + '_' + item.unread.toString() + '_' + item.starred.toString() + '_' + this.refreshKey.toString())
+          }, (item: MailItem): string => item.id.toString() + '_' + item.unread.toString() + '_' + item.starred.toString())
           ListItem() {
             this.HistoryFooter()
           }
@@ -472,8 +526,10 @@ export struct InboxPage {
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Off)
+        .attributeModifier(new MailScrollGestureModifier())
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
+        .maintainVisibleContentPosition(true)
         .onReachEnd(() => {
           if (!this.loadFailed) { this.loadMoreEmails() }
         })

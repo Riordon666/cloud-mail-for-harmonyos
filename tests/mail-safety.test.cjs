@@ -107,6 +107,15 @@ test('sent pagination passes email cursor and preserves original account metadat
   assert.equal(page.items[0].apiBaseUrl, 'https://second.example/api');
   assert.equal(page.items[0].copy().ownerEmail, 'owner@second.example');
 });
+
+test('sent messages preserve actual sender separately from list recipient display fields', async () => {
+  const h = harness(); const remote = rows(90, 1)[0]; remote.type = 1;
+  remote.toName = 'Recipient'; remote.toEmail = 'recipient@example.org';
+  h.setPayload({list:[remote]}); const item = (await h.MailService.loadSentPage(0)).items[0];
+  assert.equal(item.senderEmail, 'sender@example.com'); assert.equal(item.senderName, 'Sender');
+  assert.equal(item.email, 'recipient@example.org'); assert.equal(item.name, 'Recipient');
+  assert.equal(item.copy().senderEmail, 'sender@example.com');
+});
 test('non-advancing cursor is bounded rather than looping forever', async () => {
   const h = harness(); h.setPayload({ list: rows(100, 50) });
   const page = await h.MailService.loadInboxPage(51);

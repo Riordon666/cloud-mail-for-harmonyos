@@ -238,6 +238,35 @@ test('workerd BOUND and anchor-session logins verify one identity and preserve i
     [{ local_user_key: '17', local_email: EMAIL }])
 })
 
+test('third-party target keeps the trusted Huawei broker but skips unrelated primary mailbox refresh', async t => {
+  const f = await fixture(t, call => {
+    assert.equal(call.url, ANCHOR + '/oauth/huawei/platform-login')
+    assert.deepEqual(JSON.parse(call.body), { authorizationCode: CODE })
+    return upstreamJson({ code: 200, data: { identity: IDENTITY, status: 'BOUND', token: SESSION, email: EMAIL } })
+  })
+  await f.query("INSERT INTO platform_user(platform_user_id,huawei_user_id,open_id) VALUES(0,'fixture-admin','fixture-admin')")
+  await f.query("INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES('external','External','https://external.runtime.test/api','external.runtime.test',0)")
+  const response = await f.call({ ...FLOWS[0], body: { authorizationCode: CODE, targetInstanceId: 'external' } })
+  assert.equal(response.status, 200)
+  const data = (await response.json()).data
+  assert.equal(data.user.huaweiUserId, IDENTITY.huaweiUserId)
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual(await f.query('SELECT * FROM instance_binding'), [])
+  assert.equal((await f.call({ path: '/api/platform/me/bindings' }, data.token)).status, 200)
+})
+
+test('external target cannot skip the identity trust root or use an unregistered service', async t => {
+  const f = await fixture(t, () => upstreamJson({ code: 401 }, 401))
+  const body = { authorizationCode: CODE, targetInstanceId: 'missing' }
+  assert.equal((await f.call({ ...FLOWS[0], body })).status, 404)
+  assert.equal(f.calls.length, 0)
+  await f.query("INSERT INTO platform_user(platform_user_id,huawei_user_id,open_id) VALUES(0,'fixture-admin','fixture-admin')")
+  await f.query("INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES('external','External','https://external.runtime.test/api','external.runtime.test',0)")
+  assert.equal((await f.call({ ...FLOWS[0], body: { ...body, targetInstanceId: 'external' } })).status, 401)
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual(await f.query('SELECT * FROM platform_user WHERE platform_user_id<>0'), [])
+})
+
 function verifiedResponse(call) {
   if (call.url === ANCHOR + FLOWS[0].upstream) {
     return upstreamJson({ code: 200, data: { identity: IDENTITY, status: 'BOUND', token: SESSION, email: EMAIL } })

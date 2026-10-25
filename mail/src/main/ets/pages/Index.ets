@@ -11,6 +11,7 @@ import { SettingsPage } from "./SettingsPage"
 import { DetailPageContent } from "./DetailPage"
 import { ComposePageContent, ComposeParams } from "./ComposePage"
 import { MailDetailParams, MailItem } from '../common/MailModels'
+import { MailNavigation } from '../common/MailNavigation'
 import { MailService } from '../common/MailService'
 import { MailDetailCache } from '../common/MailDetailCache'
 import { NativeCapabilities } from '../common/NativeCapabilities'
@@ -28,6 +29,7 @@ import { AnalyticsPage } from "./AnalyticsPage"
 import { RegistrationCodePage } from "./RegistrationCodePage"
 import { HuaweiAccountManagementPage } from "./HuaweiAccountManagementPage"
 import { InstanceManagementPage } from './InstanceManagementPage'
+import { DiagnosticsPage } from './DiagnosticsPage'
 import { NotFoundPage } from "./NotFoundPage"
 import { SplashPage } from "./SplashPage"
 import Constants from "../common/Constants"
@@ -36,8 +38,13 @@ import { AccountCenterSheetHost } from "../components/AccountCenterSheetHost"
 @Entry
 @Component
 struct Index {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
   @State currentTab: number = 0
-  @StorageLink('authToken') authToken: string = ''
+  @StorageLink('authToken') @Watch('onAuthChanged') authToken: string = ''
   @StorageLink('pushOpenRevision') @Watch('onPushOpenChanged') pushOpenRevision: number = 0
   @StorageLink('platformRevision') @Watch('onPushSessionChanged') platformRevision: number = 0
   @StorageLink('sessionRevision') @Watch('onPushSessionChanged') pushSessionRevision: number = 0
@@ -82,30 +89,38 @@ struct Index {
       return
     }
     this.isHomePrepared = true
-    try {
-      this.tabController.preloadItems([0, 1, 2, 3, 4])
-    } catch (err) {
-      console.error("init failed")
-    }
+    // Other folders remain lazy. Cached folders receive visibility separately from their lifetime.
   }
 
   build() {
     Stack() {
     if (this.authToken === '') {
-      AuthPage({
-        onAuthenticated: () => {
-          this.currentTab = 0
-          this.prepareHome()
-          PushService.refresh()
-          this.openPushTarget()
-        }
-      })
+      // Keep login and its diagnostics outside the mail-only parallel-view host.
+      HdsNavigation(this.pathStack) {
+        AuthPage({
+          onAuthenticated: () => {
+            this.pathStack.clear()
+            this.currentTab = 0
+            this.prepareHome()
+            PushService.refresh()
+            this.openPushTarget()
+          }
+        })
+      }
+      .id('cloudmail-auth-navigation')
+      .navDestination(this.navDestinationBuilder)
+      .hideTitleBar(true)
+      .hideToolBar(true)
+      .mode(NavigationMode.Stack)
+      .width('100%')
+      .height('100%')
     } else {
       HdsNavigation(this.pathStack) {
       Stack({ alignContent: Alignment.BottomEnd }) {
-        HdsTabs({ controller: this.tabController, index: this.currentTab }) {
+        HdsTabs({ controller: this.tabController, index: this.currentTab, barPosition: BarPosition.End }) {
           TabContent() {
             InboxPage({
+              isVisible: this.currentTab === 0,
               scroller: this.inboxScroller,
               searchText: $inboxSearchText,
               topContentInset: this.getInboxTopContentInset()
@@ -118,10 +133,11 @@ struct Index {
               selected: new SymbolGlyphModifier($r("sys.symbol.envelope_fill"))
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                 .fontColor([$r("app.color.primary")])
-            }, "收件箱"))
+            }, this.text($r('app.string.review_ui_inbox'))))
 
           TabContent() {
             SentPage({
+              isVisible: this.currentTab === 1,
               scroller: this.sentScroller,
               topContentInset: this.getHomeTitleContentInset()
             })
@@ -133,7 +149,7 @@ struct Index {
               selected: new SymbolGlyphModifier($r("sys.symbol.paperplane_fill"))
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                 .fontColor([$r("app.color.primary")])
-            }, "已发送"))
+            }, this.text($r('app.string.review_ui_sent'))))
 
           TabContent() {
             DraftsPage({
@@ -148,10 +164,11 @@ struct Index {
               selected: new SymbolGlyphModifier($r("sys.symbol.doc"))
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                 .fontColor([$r("app.color.primary")])
-            }, "草稿箱"))
+            }, this.text($r('app.string.review_ui_drafts'))))
 
           TabContent() {
             StarredPage({
+              isVisible: this.currentTab === 3,
               scroller: this.starredScroller,
               topContentInset: this.getHomeTitleContentInset()
             })
@@ -163,7 +180,7 @@ struct Index {
               selected: new SymbolGlyphModifier($r("sys.symbol.star_fill"))
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                 .fontColor([$r("app.color.primary")])
-            }, "星标邮件"))
+            }, this.text($r('app.string.review_ui_starred'))))
 
           TabContent() {
             SettingsPage({
@@ -190,7 +207,7 @@ struct Index {
               selected: new SymbolGlyphModifier($r("sys.symbol.person_fill"))
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                 .fontColor([$r("app.color.primary")])
-            }, "个人设置"))
+            }, this.text($r('app.string.review_ui_settings'))))
         }
         .scrollable(false)
         .barOverlap(true)
@@ -206,7 +223,7 @@ struct Index {
           }
         })
         .onChange((index: number) => {
-          this.currentTab = index
+          this.changeTab(index)
           if (index === 4) {
             this.refreshUserIdentity()
           }
@@ -215,7 +232,7 @@ struct Index {
         .height("100%")
         .id('home-tabs-' + this.instanceRevision.toString())
 
-        Row() {
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
           SymbolGlyph($r("sys.symbol.square_and_pencil_fill"))
             .fontColor([$r("sys.color.icon_on_primary")])
             .fontSize($r("sys.float.Title_M"))
@@ -223,8 +240,7 @@ struct Index {
         .backgroundColor($r("sys.color.background_emphasize"))
         .borderRadius("50%")
         .clip(true)
-        .alignItems(VerticalAlign.Center)
-        .justifyContent(FlexAlign.Center)
+        .accessibilityText($r('app.string.review_compose'))
         .width(56)
         .aspectRatio(1)
         .margin({ right: 16, bottom: 108 })
@@ -239,6 +255,7 @@ struct Index {
       })
       .backgroundColor($r("app.color.background"))
     }
+    .id('cloudmail-main-navigation')
     .navDestination(this.navDestinationBuilder)
     .titleBar({
       content: {
@@ -251,7 +268,7 @@ struct Index {
           maxCount: this.currentTab < 4 ? 1 : 0,
           value: this.currentTab < 4 ? [{
             content: {
-              label: '账号中心',
+              label: this.text($r('app.string.review_ui_account_center')),
               icon: this.huaweiAvatarUrl === '' ? $r('sys.symbol.person') : this.huaweiAvatarUrl,
               type: IconStyleMode.LARGE,
               isEnabled: true,
@@ -265,8 +282,8 @@ struct Index {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -337,7 +354,7 @@ struct Index {
   }
 
   private logout(): void {
-    PushService.disable()
+    PushService.disableAll()
     try {
       AuthService.logout()
     } catch (err) {
@@ -346,8 +363,29 @@ struct Index {
     this.currentTab = 0
   }
 
+  private onAuthChanged(): void {
+    if (this.authToken !== '') { return }
+    // A session can expire while its detail remains visible in the right pane.
+    this.pathStack.clear()
+    this.pushOpenSequence++
+    this.currentTab = 0
+    this.isHomePrepared = false
+    this.showAccountCenterSheet = false
+    this.inboxSearchText = ''
+  }
+
+  private changeTab(index: number): void {
+    if (index !== this.currentTab) {
+      // Never leave a stale inbox detail beside another folder/settings tab.
+      this.pathStack.clear()
+      this.pushOpenSequence++
+    }
+    this.currentTab = index
+  }
+
   private onInstanceChanged(): void {
     this.currentTab = 0
+    this.inboxSearchText = ''
     this.pathStack.clear()
     this.isHomePrepared = false
     this.prepareHome()
@@ -366,6 +404,20 @@ struct Index {
     if (this.showSplash || this.authToken === '' || !this.isHomePrepared) { return }
     const target: PushOpenTarget | null = PushService.takeOpenTarget()
     if (target === null) { return }
+    const currentOwner: string = (AppStorage.get('authEmail') as string | undefined) ?? ''
+    const needsSwitch: boolean = !PushOpenTarget.matches(target, PushService.currentProfileId(),
+      SessionService.getActiveInstanceId(), currentOwner)
+    // Do not discard a compose form or a management editor just because a notification was tapped.
+    if (this.pathStack.getAllPathName().includes('ComposePage') ||
+      (needsSwitch && (this.pathStack.size() > 0 || this.showAccountCenterSheet))) {
+      this.getUIContext().getPromptAction().showToast({ message: $r('app.string.review_push_finish_editing') })
+      return
+    }
+    if (!PushService.activateOpenTarget(target)) {
+      this.getUIContext().getPromptAction().showToast({ message: $r('app.string.push_open_other_account') })
+      return
+    }
+    // Activation may change the session and clear the navigation stack. Capture after that change.
     const openSequence: number = ++this.pushOpenSequence
     const owner: string = (AppStorage.get('authEmail') as string | undefined) ?? ''
     const revision: number = (AppStorage.get('sessionRevision') as number | undefined) ?? 0
@@ -401,7 +453,7 @@ struct Index {
         !PushOpenTarget.matches(target, PushService.currentProfileId(), SessionService.getActiveInstanceId(), owner) ||
         mail.accountId !== target.accountId || mail.id !== target.emailId) { return }
       this.showAccountCenterSheet = false
-      this.pathStack.pushPathByName('DetailPage', new MailDetailParams(mail, [mail], 0))
+      MailNavigation.openDetail(this.pathStack, new MailDetailParams(mail, [mail], 0))
     } catch (err) {
       this.getUIContext().getPromptAction().showToast({ message: $r('app.string.push_open_failed') })
     }
@@ -412,7 +464,7 @@ struct Index {
   }
 
   private getCurrentTitle(): string {
-    const titles: string[] = ['收件箱', '已发送', '草稿箱', '星标邮件', '个人设置']
+    const titles: string[] = [this.text($r('app.string.review_ui_inbox')), this.text($r('app.string.review_ui_sent')), this.text($r('app.string.review_ui_drafts')), this.text($r('app.string.review_ui_starred')), this.text($r('app.string.review_ui_settings'))]
     return titles[this.currentTab]
   }
 
@@ -430,7 +482,7 @@ struct Index {
       Column() {
         Search({
           value: this.inboxSearchText,
-          placeholder: '搜索邮件',
+          placeholder: this.text($r('app.string.review_ui_search_mail')),
           controller: this.inboxSearchController
         })
           .searchIcon({ src: $r('sys.media.ohos_ic_public_search_filled'), size: 20 })
@@ -481,6 +533,8 @@ struct Index {
       }
     } else if (name === 'AccountsPage') {
       AccountsPage()
+    } else if (name === 'DiagnosticsPage') {
+      DiagnosticsPage()
     } else if (name === 'SystemSettingsPage') {
       SystemSettingsPage()
     } else if (name === 'UserManagementPage') {

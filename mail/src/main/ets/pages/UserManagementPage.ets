@@ -1,15 +1,22 @@
 ﻿import { PromptAction } from '@kit.ArkUI'
 import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
+import { RequestScope } from '../common/RequestScope'
 import Constants from '../common/Constants'
 import { LengthMetrics } from '@kit.ArkUI'
 import { AdminResult, AdminRole, AdminService, AdminUser, AdminUserPage } from '../common/AdminService'
-import { AdminRequestGate, AdminRequestTicket } from '../common/AdminRequestScope'
+import { AdminRequestGate, AdminRequestScope, AdminRequestTicket } from '../common/AdminRequestScope'
 import { EmptyState } from '../components/EmptyState'
 import { SessionService } from '../common/SessionService'
 
 @Component
 export struct UserManagementPage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
+  @State isSubmitting: boolean = false
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('adminUserRevision') @Watch('onUserRevision') userRevision: number = 0
@@ -74,18 +81,18 @@ export struct UserManagementPage {
   build() {
     HdsNavDestination() {
       if (this.authRole !== 'admin') {
-        EmptyState({ icon: $r('sys.symbol.person'), message: '仅管理员可访问用户管理' })
+        EmptyState({ icon: $r('sys.symbol.person'), message: this.text($r('app.string.review_ui_only_administrators_can_manage_users')) })
       } else {
         Stack() {
           Scroll(this.scroller) {
             Column({ space: Constants.GAP_MEDIUM }) {
               Row() {
                 Column() {
-                  Text('用户管理')
+                  Text(this.text($r('app.string.review_ui_user_management')))
                     .fontSize(Constants.FONT_SIZE_TITLE)
                     .fontWeight(FontWeight.Bold)
                     .fontColor($r('app.color.text_primary'))
-                  Text('创建、编辑、禁用或恢复站内邮箱用户。')
+                  Text(this.text($r('app.string.review_ui_create_edit_disable_or_restore_mailbox_users')))
                     .fontSize(Constants.FONT_SIZE_COMMON)
                     .fontColor($r('app.color.text_secondary'))
                     .margin({ top: 4 })
@@ -100,6 +107,7 @@ export struct UserManagementPage {
                 .width(44)
                 .height(44)
                 .backgroundColor($r('app.color.primary'))
+                .enabled(!this.isSubmitting)
                 .onClick(() => { this.openCreateDialog() })
               }
               .width('100%')
@@ -124,7 +132,7 @@ export struct UserManagementPage {
                 Text($r('app.string.admin_loading'))
                   .fontColor($r('app.color.text_secondary'))
               } else if (this.getFilteredUsers().length === 0) {
-                EmptyState({ icon: $r('sys.symbol.person'), message: '没有匹配的用户', iconSize: 40 })
+                EmptyState({ icon: $r('sys.symbol.person'), message: this.text($r('app.string.review_ui_no_matching_users')), iconSize: 40 })
                   .height(220)
               } else {
                 Column({ space: Constants.GAP_SMALL }) {
@@ -158,15 +166,15 @@ export struct UserManagementPage {
       }
     }
     .titleBar({
-      content: { title: { mainTitle: '用户管理' } },
+      content: { title: { mainTitle: this.text($r('app.string.review_ui_user_management')) } },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: true,
       style: {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -201,7 +209,7 @@ export struct UserManagementPage {
 
   @Builder
   private FilterButton(label: string) {
-    Button(label, { type: ButtonType.Normal, stateEffect: true })
+    Button(this.statusLabel(label), { type: ButtonType.Normal, stateEffect: true })
       .height(32)
       .fontSize(Constants.FONT_SIZE_SMALL)
       .fontColor(this.statusFilter === label ? $r('sys.color.icon_on_primary') : $r('app.color.text_secondary'))
@@ -224,7 +232,7 @@ export struct UserManagementPage {
             .fontSize(Constants.FONT_SIZE_SUBTITLE)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
-          Text(this.getRoleName(item.roleId) + ' · 已发送 ' + item.sendCount.toString() + ' 封')
+          Text(this.getRoleName(item.roleId) + this.text($r('app.string.review_ui_sent_2')) + item.sendCount.toString() + this.text($r('app.string.review_ui_messages')))
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .margin({ top: 4 })
@@ -242,31 +250,35 @@ export struct UserManagementPage {
 
       Row({ space: Constants.GAP_SMALL }) {
         if (item.deleted) {
-          Button('恢复', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_restore')), { type: ButtonType.Normal, stateEffect: true })
             .height(32)
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.primary'))
             .backgroundColor($r('app.color.primary_light'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.restoreUser(item.id) })
         } else {
-          Button('编辑', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_edit')), { type: ButtonType.Normal, stateEffect: true })
             .height(32)
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.primary'))
             .backgroundColor($r('app.color.primary_light'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.openEditDialog(item) })
-          Button('重置计数', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_reset_count')), { type: ButtonType.Normal, stateEffect: true })
             .height(32)
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.resetSendCount(item.id) })
           if (item.roleId !== 'admin') {
-            Button('删除', { type: ButtonType.Normal, stateEffect: true })
+            Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
               .height(32)
               .fontSize(Constants.FONT_SIZE_SMALL)
               .fontColor($r('app.color.danger'))
               .backgroundColor($r('app.color.background'))
+              .enabled(!this.isSubmitting)
               .onClick(() => { this.openDeleteDialog(item) })
           }
         }
@@ -283,7 +295,7 @@ export struct UserManagementPage {
   @Builder
   private Pagination() {
     Row() {
-      Button('上一页', { type: ButtonType.Normal, stateEffect: true })
+      Button(this.text($r('app.string.review_ui_previous_page')), { type: ButtonType.Normal, stateEffect: true })
         .height(36)
         .enabled(!this.isLoading && this.currentPage > 1)
         .fontSize(Constants.FONT_SIZE_SMALL)
@@ -291,11 +303,11 @@ export struct UserManagementPage {
         .backgroundColor($r('app.color.card'))
         .onClick(() => { this.currentPage -= 1; this.refreshData() })
       Blank()
-      Text(this.currentPage.toString() + ' / ' + this.getPageCount().toString() + ' 页')
+      Text(this.currentPage.toString() + ' / ' + this.getPageCount().toString() + this.text($r('app.string.review_ui_pages')))
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.text_secondary'))
       Blank()
-      Button('下一页', { type: ButtonType.Normal, stateEffect: true })
+      Button(this.text($r('app.string.review_ui_next_page')), { type: ButtonType.Normal, stateEffect: true })
         .height(36)
         .enabled(!this.isLoading && this.currentPage < this.getPageCount())
         .fontSize(Constants.FONT_SIZE_SMALL)
@@ -316,19 +328,19 @@ export struct UserManagementPage {
         .backgroundColor($r('app.color.overlay'))
 
       Column({ space: Constants.GAP_MEDIUM }) {
-        Text(this.isEditing ? '编辑用户' : '创建用户')
+        Text(this.isEditing ? this.text($r('app.string.review_ui_edit_user')) : this.text($r('app.string.review_ui_create_user')))
           .fontSize(Constants.FONT_SIZE_TITLE)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
 
         if (!this.isEditing) {
-          Text('邮箱固定使用 ' + SessionService.getActiveMailDomain() + ' 后缀。')
+          Text(this.text($r('app.string.review_ui_mailbox_domain')) + SessionService.getActiveMailDomain() + this.text($r('app.string.review_ui_suffix_3')))
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
           Row() {
-            TextInput({ placeholder: '邮箱账号', text: this.emailPrefix })
+            TextInput({ placeholder: this.text($r('app.string.review_ui_mailbox_name')), text: this.emailPrefix })
               .layoutWeight(1)
               .height(46)
               .fontColor($r('app.color.text_primary'))
@@ -346,7 +358,7 @@ export struct UserManagementPage {
           .width('100%')
         }
 
-        TextInput({ placeholder: this.isEditing ? '留空则不修改密码' : '设置密码（至少 6 位）', text: this.password })
+        TextInput({ placeholder: this.isEditing ? this.text($r('app.string.review_ui_leave_blank_to_keep_the_password')) : this.text($r('app.string.review_ui_password_at_least_6_characters')), text: this.password })
           .type(InputType.Password)
           .height(46)
           .fontColor($r('app.color.text_primary'))
@@ -357,7 +369,7 @@ export struct UserManagementPage {
           .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
           .onChange((value: string) => { this.password = value })
 
-        Text('角色')
+        Text(this.text($r('app.string.review_ui_role')))
           .fontSize(Constants.FONT_SIZE_SUBTITLE)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
@@ -377,7 +389,7 @@ export struct UserManagementPage {
 
         if (this.isEditing) {
           Row() {
-            Text('账号状态')
+            Text(this.text($r('app.string.review_ui_account_status')))
               .fontSize(Constants.FONT_SIZE_SUBTITLE)
               .fontColor($r('app.color.text_primary'))
               .layoutWeight(1)
@@ -389,18 +401,20 @@ export struct UserManagementPage {
         }
 
         Row() {
-          Button('取消', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.closeUserDialog() })
-          Button(this.isEditing ? '保存' : '创建', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.isEditing ? this.text($r('app.string.review_ui_save')) : this.text($r('app.string.review_ui_create')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('sys.color.icon_on_primary'))
             .backgroundColor($r('app.color.primary'))
             .margin({ left: Constants.GAP_MEDIUM })
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.saveUser() })
         }
         .width('100%')
@@ -424,28 +438,30 @@ export struct UserManagementPage {
         .height('100%')
         .backgroundColor($r('app.color.overlay'))
       Column({ space: Constants.GAP_MEDIUM }) {
-        Text('删除用户')
+        Text(this.text($r('app.string.review_ui_delete_user')))
           .fontSize(Constants.FONT_SIZE_TITLE)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('确认删除 ' + this.deleteUserEmail + ' 吗？用户可以在此页面恢复。')
+        Text(this.text($r('app.string.review_ui_delete_4')) + this.deleteUserEmail + this.text($r('app.string.review_ui_you_can_restore_the_user_from_this_page')))
           .fontSize(Constants.FONT_SIZE_COMMON)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
         Row() {
-          Button('取消', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.closeDeleteDialog() })
-          Button('删除', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('sys.color.icon_on_primary'))
             .backgroundColor($r('app.color.danger'))
             .margin({ left: Constants.GAP_MEDIUM })
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.deleteUser() })
         }
         .width('100%')
@@ -487,7 +503,7 @@ export struct UserManagementPage {
       }
     } catch (err) {
       if (this.requestGate.isCurrent(ticket)) {
-        this.showToast('加载用户数据失败')
+        this.showToast(this.text($r('app.string.review_ui_could_not_load_users')))
       }
     } finally {
       if (this.requestGate.isCurrent(ticket)) {
@@ -523,14 +539,21 @@ export struct UserManagementPage {
         return this.roleList[i].name
       }
     }
-    return '未知角色'
+    return this.text($r('app.string.review_ui_unknown_role'))
   }
 
   private getStatusLabel(user: AdminUser): string {
     if (user.deleted) {
-      return '已删除'
+      return this.statusLabel('已删除')
     }
-    return user.status
+    return this.statusLabel(user.status)
+  }
+
+  private statusLabel(value: string): string {
+    if (value === '正常') { return this.text($r('app.string.review_ui_active')) }
+    if (value === '禁用') { return this.text($r('app.string.review_ui_disabled')) }
+    if (value === '已删除') { return this.text($r('app.string.review_ui_deleted')) }
+    return this.text($r('app.string.review_ui_all'))
   }
 
   private getStatusColor(user: AdminUser): ResourceColor {
@@ -579,51 +602,83 @@ export struct UserManagementPage {
   }
 
   private async saveUser(): Promise<void> {
-    let result: AdminResult
-    if (this.isEditing) {
-      result = await AdminService.updateUser(this.editingUserId, this.password, this.selectedRoleId, this.selectedStatus)
-    } else {
-      if (!this.isValidPrefix(this.emailPrefix)) {
-        this.showToast('请输入正确的邮箱账号')
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      let result: AdminResult
+      if (this.isEditing) {
+        result = await AdminService.updateUser(this.editingUserId, this.password, this.selectedRoleId, this.selectedStatus)
+      } else {
+        if (!this.isValidPrefix(this.emailPrefix)) {
+          this.showToast(this.text($r('app.string.review_ui_enter_a_valid_mailbox_name')))
+          return
+        }
+        result = await AdminService.createUser(
+          this.emailPrefix.trim() + SessionService.getActiveMailDomain(), this.password, this.selectedRoleId)
+      }
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (!result.success) {
+        this.showToast(result.message)
         return
       }
-      result = await AdminService.createUser(
-        this.emailPrefix.trim() + SessionService.getActiveMailDomain(), this.password, this.selectedRoleId)
+      this.closeUserDialog()
+      await this.refreshData()
+      this.showToast(this.isEditing ? this.text($r('app.string.review_ui_user_saved')) : this.text($r('app.string.review_ui_user_created')))
+    } finally {
+      this.isSubmitting = false
     }
-    if (!result.success) {
-      this.showToast(result.message)
-      return
-    }
-    this.closeUserDialog()
-    await this.refreshData()
-    this.showToast(this.isEditing ? '用户已保存' : '用户已创建')
   }
 
   private async deleteUser(): Promise<void> {
-    const result: AdminResult = await AdminService.deleteUser(this.deleteUserId)
-    if (!result.success) {
-      this.showToast(result.message)
-      return
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.deleteUser(this.deleteUserId)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (!result.success) {
+        this.showToast(result.message)
+        return
+      }
+      this.closeDeleteDialog()
+      await this.refreshData()
+      this.showToast(this.text($r('app.string.review_ui_user_deleted')))
+    } finally {
+      this.isSubmitting = false
     }
-    this.closeDeleteDialog()
-    await this.refreshData()
-    this.showToast('用户已删除')
   }
 
   private async restoreUser(userId: number): Promise<void> {
-    const result: AdminResult = await AdminService.restoreUser(userId)
-    if (result.success) {
-      await this.refreshData()
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.restoreUser(userId)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (result.success) {
+        await this.refreshData()
+      }
+      this.showToast(result.success ? this.text($r('app.string.review_ui_user_restored')) : result.message)
+    } finally {
+      this.isSubmitting = false
     }
-    this.showToast(result.success ? '用户已恢复' : result.message)
   }
 
   private async resetSendCount(userId: number): Promise<void> {
-    const result: AdminResult = await AdminService.resetSendCount(userId)
-    if (result.success) {
-      await this.refreshData()
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.resetSendCount(userId)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (result.success) {
+        await this.refreshData()
+      }
+      this.showToast(result.success ? this.text($r('app.string.review_ui_send_count_reset')) : result.message)
+    } finally {
+      this.isSubmitting = false
     }
-    this.showToast(result.success ? '发送计数已重置' : result.message)
   }
 
   private getDefaultRoleId(): string {

@@ -1,6 +1,8 @@
 ﻿import { PromptAction } from '@kit.ArkUI'
 import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
+import { RequestScope } from '../common/RequestScope'
+import { AdminRequestGate, AdminRequestScope, AdminRequestTicket } from '../common/AdminRequestScope'
 import Constants from '../common/Constants'
 import { LengthMetrics } from '@kit.ArkUI'
 import { AdminPermission, AdminResult, AdminRole, AdminService } from '../common/AdminService'
@@ -20,9 +22,16 @@ class PermissionItem {
 
 @Component
 export struct RoleManagementPage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
+  @State isSubmitting: boolean = false
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('adminRoleRevision') @Watch('onRoleRevision') roleRevision: number = 0
+  @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
   @State roleList: AdminRole[] = []
   @State showRoleDialog: boolean = false
   @State isEditing: boolean = false
@@ -32,10 +41,27 @@ export struct RoleManagementPage {
   @State deleteRoleId: string = ''
   @State deleteRoleName: string = ''
   @State permissionItems: PermissionItem[] = []
+  private visible: boolean = false
+  private requestGate: AdminRequestGate = new AdminRequestGate()
   private toast: PromptAction = this.getUIContext().getPromptAction()
 
   aboutToAppear(): void {
+    this.visible = true
     AdminService.initialize()
+    this.refreshRoles()
+  }
+
+  aboutToDisappear(): void {
+    this.visible = false
+    this.requestGate.cancel()
+  }
+
+  private onSessionChanged(): void {
+    this.requestGate.cancel()
+    this.roleList = []
+    this.permissionItems = []
+    this.closeRoleDialog()
+    this.closeDeleteDialog()
     this.refreshRoles()
   }
 
@@ -46,18 +72,18 @@ export struct RoleManagementPage {
   build() {
     HdsNavDestination() {
       if (this.authRole !== 'admin') {
-        EmptyState({ icon: $r('sys.symbol.person'), message: '仅管理员可访问角色权限' })
+        EmptyState({ icon: $r('sys.symbol.person'), message: this.text($r('app.string.review_ui_only_administrators_can_manage_roles')) })
       } else {
         Stack({ alignContent: Alignment.TopStart }) {
           Scroll(this.scroller) {
             Column({ space: Constants.GAP_MEDIUM }) {
               Row() {
                 Column() {
-                  Text('角色权限')
+                  Text(this.text($r('app.string.review_ui_roles_and_permissions')))
                     .fontSize(Constants.FONT_SIZE_TITLE)
                     .fontWeight(FontWeight.Bold)
                     .fontColor($r('app.color.text_primary'))
-                  Text('按角色配置管理能力，默认角色会用于新用户创建。')
+                  Text(this.text($r('app.string.review_ui_assign_permissions_by_role_the_default_role_is_used_for_new_users')))
                     .fontSize(Constants.FONT_SIZE_COMMON)
                     .fontColor($r('app.color.text_secondary'))
                     .margin({ top: 4 })
@@ -72,12 +98,13 @@ export struct RoleManagementPage {
                 .width(44)
                 .height(44)
                 .backgroundColor($r('app.color.primary'))
+                .enabled(!this.isSubmitting)
                 .onClick(() => { this.openCreateDialog() })
               }
               .width('100%')
 
               if (this.roleList.length === 0) {
-                EmptyState({ icon: $r('sys.symbol.person'), message: '暂无角色', iconSize: 40 })
+                EmptyState({ icon: $r('sys.symbol.person'), message: this.text($r('app.string.review_ui_no_roles')), iconSize: 40 })
                   .height(220)
               } else {
                 Column({ space: Constants.GAP_SMALL }) {
@@ -108,15 +135,15 @@ export struct RoleManagementPage {
       }
     }
     .titleBar({
-      content: { title: { mainTitle: '角色权限' } },
+      content: { title: { mainTitle: this.text($r('app.string.review_ui_roles_and_permissions')) } },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: true,
       style: {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -148,7 +175,7 @@ export struct RoleManagementPage {
           .fontColor($r('app.color.text_primary'))
           .layoutWeight(1)
         if (role.isDefault) {
-          Text('默认角色')
+          Text(this.text($r('app.string.review_ui_default_role')))
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.primary'))
             .padding({ left: 8, right: 8, top: 4, bottom: 4 })
@@ -157,33 +184,36 @@ export struct RoleManagementPage {
         }
       }
       .width('100%')
-      Text('已授权 ' + role.permissions.length.toString() + ' 项：' + this.getPermissionSummary(role.permissions))
+      Text(this.text($r('app.string.review_ui_permissions_granted')) + role.permissions.length.toString() + this.text($r('app.string.review_ui_items')) + this.getPermissionSummary(role.permissions))
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.text_secondary'))
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
       Row({ space: Constants.GAP_SMALL }) {
-        Button('编辑', { type: ButtonType.Normal, stateEffect: true })
+        Button(this.text($r('app.string.review_ui_edit')), { type: ButtonType.Normal, stateEffect: true })
           .height(32)
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.primary'))
           .backgroundColor($r('app.color.primary_light'))
+          .enabled(!this.isSubmitting)
           .onClick(() => { this.openEditDialog(role) })
         if (!role.isDefault) {
-          Button('设为默认', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_set_as_default')), { type: ButtonType.Normal, stateEffect: true })
             .height(32)
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.setDefaultRole(role.id) })
         }
         if (role.id !== 'admin' && !role.isDefault) {
-          Button('删除', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
             .height(32)
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.danger'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.openDeleteDialog(role) })
         }
       }
@@ -205,12 +235,12 @@ export struct RoleManagementPage {
         .backgroundColor($r('app.color.overlay'))
       Scroll() {
         Column({ space: Constants.GAP_MEDIUM }) {
-          Text(this.isEditing ? '编辑角色' : '创建角色')
+          Text(this.isEditing ? this.text($r('app.string.review_ui_edit_role')) : this.text($r('app.string.review_ui_create_role')))
             .fontSize(Constants.FONT_SIZE_TITLE)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
             .width('100%')
-          TextInput({ placeholder: '角色名称', text: this.roleName })
+          TextInput({ placeholder: this.text($r('app.string.review_ui_role_name')), text: this.roleName })
             .height(46)
             .fontColor($r('app.color.text_primary'))
             .placeholderColor($r('app.color.text_tertiary'))
@@ -219,7 +249,7 @@ export struct RoleManagementPage {
             .borderRadius(Constants.RADIUS_SMALL)
             .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
             .onChange((value: string) => { this.roleName = value })
-          Text('权限')
+          Text(this.text($r('app.string.review_ui_permissions')))
             .fontSize(Constants.FONT_SIZE_SUBTITLE)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
@@ -251,18 +281,20 @@ export struct RoleManagementPage {
           }
           .width('100%')
           Row() {
-            Button('取消', { type: ButtonType.Normal, stateEffect: true })
+            Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
               .layoutWeight(1)
               .height(44)
               .fontColor($r('app.color.text_primary'))
               .backgroundColor($r('app.color.background'))
+              .enabled(!this.isSubmitting)
               .onClick(() => { this.closeRoleDialog() })
-            Button(this.isEditing ? '保存' : '创建', { type: ButtonType.Normal, stateEffect: true })
+            Button(this.isEditing ? this.text($r('app.string.review_ui_save')) : this.text($r('app.string.review_ui_create')), { type: ButtonType.Normal, stateEffect: true })
               .layoutWeight(1)
               .height(44)
               .fontColor($r('sys.color.icon_on_primary'))
               .backgroundColor($r('app.color.primary'))
               .margin({ left: Constants.GAP_MEDIUM })
+              .enabled(!this.isSubmitting)
               .onClick(() => { this.saveRole() })
           }
           .width('100%')
@@ -291,28 +323,30 @@ export struct RoleManagementPage {
         .height('100%')
         .backgroundColor($r('app.color.overlay'))
       Column({ space: Constants.GAP_MEDIUM }) {
-        Text('删除角色')
+        Text(this.text($r('app.string.review_ui_delete_role')))
           .fontSize(Constants.FONT_SIZE_TITLE)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('确定删除角色“' + this.deleteRoleName + '”吗？')
+        Text(this.text($r('app.string.review_ui_delete_role_1')) + this.deleteRoleName + this.text($r('app.string.review_ui_suffix')))
           .fontSize(Constants.FONT_SIZE_COMMON)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
         Row() {
-          Button('取消', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.closeDeleteDialog() })
-          Button('删除', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('sys.color.icon_on_primary'))
             .backgroundColor($r('app.color.danger'))
             .margin({ left: Constants.GAP_MEDIUM })
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.deleteRole() })
         }
         .width('100%')
@@ -329,17 +363,24 @@ export struct RoleManagementPage {
   }
 
   private async refreshRoles(): Promise<void> {
+    if (!this.visible || this.authRole !== 'admin') { return }
+    const ticket: AdminRequestTicket = this.requestGate.start()
     try {
-      this.roleList = await AdminService.getRoles()
+      const roles: AdminRole[] = await AdminService.getRoles()
+      if (!this.requestGate.isCurrent(ticket)) { return }
       const permissions: AdminPermission[] = await AdminService.getPermissions()
+      if (!this.requestGate.isCurrent(ticket)) { return }
       const items: PermissionItem[] = []
       for (let index = 0; index < permissions.length; index++) {
         const permission: AdminPermission = permissions[index]
-        items.push(new PermissionItem(permission.id, permission.name, '服务端权限'))
+        items.push(new PermissionItem(permission.id, permission.name, this.text($r('app.string.review_ui_server_permission'))))
       }
+      this.roleList = roles
       this.permissionItems = items
     } catch (err) {
-      this.showToast('加载角色数据失败')
+      if (this.requestGate.isCurrent(ticket)) {
+        this.showToast(this.text($r('app.string.review_ui_could_not_load_roles')))
+      }
     }
   }
 
@@ -370,27 +411,43 @@ export struct RoleManagementPage {
   }
 
   private async saveRole(): Promise<void> {
-    let result: AdminResult
-    if (this.isEditing) {
-      result = await AdminService.updateRole(this.editingRoleId, this.roleName.trim(), this.selectedPermissions)
-    } else {
-      result = await AdminService.createRole(this.roleName.trim(), this.selectedPermissions)
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      let result: AdminResult
+      if (this.isEditing) {
+        result = await AdminService.updateRole(this.editingRoleId, this.roleName.trim(), this.selectedPermissions)
+      } else {
+        result = await AdminService.createRole(this.roleName.trim(), this.selectedPermissions)
+      }
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (!result.success) {
+        this.showToast(result.message)
+        return
+      }
+      this.closeRoleDialog()
+      await this.refreshRoles()
+      this.showToast(this.isEditing ? this.text($r('app.string.review_ui_role_saved')) : this.text($r('app.string.review_ui_role_created')))
+    } finally {
+      this.isSubmitting = false
     }
-    if (!result.success) {
-      this.showToast(result.message)
-      return
-    }
-    this.closeRoleDialog()
-    await this.refreshRoles()
-    this.showToast(this.isEditing ? '角色已保存' : '角色已创建')
   }
 
   private async setDefaultRole(roleId: string): Promise<void> {
-    const result: AdminResult = await AdminService.setDefaultRole(roleId)
-    if (result.success) {
-      await this.refreshRoles()
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.setDefaultRole(roleId)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (result.success) {
+        await this.refreshRoles()
+      }
+      this.showToast(result.success ? this.text($r('app.string.review_ui_default_role_updated')) : result.message)
+    } finally {
+      this.isSubmitting = false
     }
-    this.showToast(result.success ? '默认角色已更新' : result.message)
   }
 
   private openDeleteDialog(role: AdminRole): void {
@@ -404,14 +461,22 @@ export struct RoleManagementPage {
   }
 
   private async deleteRole(): Promise<void> {
-    const result: AdminResult = await AdminService.deleteRole(this.deleteRoleId)
-    if (!result.success) {
-      this.showToast(result.message)
-      return
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.deleteRole(this.deleteRoleId)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (!result.success) {
+        this.showToast(result.message)
+        return
+      }
+      this.closeDeleteDialog()
+      await this.refreshRoles()
+      this.showToast(this.text($r('app.string.review_ui_role_deleted')))
+    } finally {
+      this.isSubmitting = false
     }
-    this.closeDeleteDialog()
-    await this.refreshRoles()
-    this.showToast('角色已删除')
   }
 
   private hasPermission(permission: string): boolean {

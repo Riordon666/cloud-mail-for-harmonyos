@@ -1,6 +1,8 @@
 ﻿import Constants from '../common/Constants'
 import { ApiException } from '../common/HttpClient'
+import { MailScrollGestureModifier } from '../common/Api26UiModifiers'
 import { MailDetailParams, MailItem } from '../common/MailModels'
+import { MailNavigation } from '../common/MailNavigation'
 import { MailService } from '../common/MailService'
 import { MailHistoryKind, MailHistoryLoader } from '../common/MailHistoryLoader'
 import { MailListDataSource } from '../common/MailListDataSource'
@@ -13,10 +15,14 @@ import { MailHistoryFooter } from '../components/MailHistoryFooter'
 export struct StarredPage {
   scroller: Scroller = new Scroller()
   @Prop topContentInset: number = Constants.TITLE_BAR_HEIGHT_MINI
+  @Prop @Watch('onVisibilityChanged') isVisible: boolean = true
   private dataSource: MailListDataSource = new MailListDataSource()
   private history: MailHistoryLoader = new MailHistoryLoader(MailHistoryKind.Starred)
   private operation: number = 0
   private active: boolean = false
+  private loaded: boolean = false
+  private dirty: boolean = true
+  private lastRevision: number = 0
   private pathStack: NavPathStack = AppStorage.get('appPathStack') as NavPathStack
   private toast: PromptAction = this.getUIContext().getPromptAction()
   @StorageLink('mailRevision') @Watch('onMailRevision') mailRevision: number = 0
@@ -32,7 +38,8 @@ export struct StarredPage {
 
   aboutToAppear(): void {
     this.active = true
-    this.loadStarredEmails()
+    this.lastRevision = (AppStorage.get('mailRevision') as number) || 0
+    if (this.isVisible) { this.loadStarredEmails() }
   }
 
   aboutToDisappear(): void {
@@ -43,17 +50,66 @@ export struct StarredPage {
 
   private onSessionChanged(): void {
     if (this.active) {
+      this.loaded = false
+      this.dirty = true
+      this.operation++
+      this.history.cancel()
       this.starList = []
       this.dataSource.setData([])
-      this.loadStarredEmails()
+      if (this.isVisible) { this.loadStarredEmails() }
     }
   }
 
   private onMailRevision(): void {
-    if (this.active) { this.loadStarredEmails(false) }
+    if (!this.active) { return }
+    if (!this.isVisible) { this.dirty = true; return }
+    if (!this.loaded) { return }
+    const refresh: boolean = this.history.applyChangesAfter(this.lastRevision)
+    this.lastRevision = this.mailRevision
+    this.syncHistory()
+    if (refresh) { this.refreshChanged() }
+  }
+
+  private onVisibilityChanged(): void {
+    if (!this.active) { return }
+    if (!this.isVisible) {
+      if (this.isLoading || this.loadingMore) { this.dirty = true }
+      this.operation++
+      this.history.cancel()
+      this.isLoading = false
+      this.loadingMore = false
+      this.refreshing = false
+      this.refreshStatus = RefreshStatus.Inactive
+    } else if (!this.loaded) {
+      this.loadStarredEmails()
+    } else {
+      const refresh: boolean = this.history.applyChangesAfter(this.lastRevision)
+      this.lastRevision = this.mailRevision
+      this.syncHistory()
+      if (this.dirty || refresh) { this.refreshChanged() }
+    }
+  }
+
+  private async refreshChanged(): Promise<void> {
+    const operation: number = ++this.operation
+    const scope: string = MailHistoryLoader.sessionKey()
+    this.loadingMore = true
+    this.dirty = false
+    this.loadFailed = false
+    try {
+      if (await this.history.refreshHead() && this.isCurrent(operation, scope)) {
+        this.lastRevision = this.mailRevision
+        this.syncHistory()
+      }
+    } catch (err) {
+      if (this.isCurrent(operation, scope)) { this.dirty = true; this.loadFailed = true }
+    } finally {
+      if (this.isCurrent(operation, scope)) { this.loadingMore = false }
+    }
   }
 
   private async loadStarredEmails(showLoading: boolean = true): Promise<void> {
+    if (!this.isVisible) { this.dirty = true; return }
     this.history.reset()
     this.hasMore = true
     this.stalled = false
@@ -67,6 +123,9 @@ export struct StarredPage {
     try {
       if (await this.history.loadNext() && this.isCurrent(operation, scope)) {
         this.syncHistory()
+        this.loaded = true
+        this.dirty = false
+        this.lastRevision = this.mailRevision
       }
     } catch (err) {
       if (this.isCurrent(operation, scope)) {
@@ -83,7 +142,8 @@ export struct StarredPage {
   }
 
   private async loadMore(): Promise<void> {
-    if (this.isLoading || this.loadingMore || !this.hasMore) { return }
+    if (this.dirty && this.isVisible && this.active && !this.loadingMore) { await this.refreshChanged(); return }
+    if (!this.isVisible || !this.active || this.isLoading || this.loadingMore || !this.hasMore) { return }
     const operation: number = this.operation
     const scope: string = MailHistoryLoader.sessionKey()
     this.loadingMore = true
@@ -103,7 +163,7 @@ export struct StarredPage {
   }
 
   private isCurrent(operation: number, scope: string): boolean {
-    return this.active && operation === this.operation && scope === MailHistoryLoader.sessionKey()
+    return this.active && this.isVisible && operation === this.operation && scope === MailHistoryLoader.sessionKey()
   }
 
   private syncHistory(): void {
@@ -115,7 +175,7 @@ export struct StarredPage {
 
   private openDetail(item: MailItem, index: number): void {
     const params: MailDetailParams = new MailDetailParams(item, this.starList, index)
-    this.pathStack.pushPathByName('DetailPage', params)
+    MailNavigation.openDetail(this.pathStack, params)
   }
 
   private async cancelStar(id: number): Promise<void> {
@@ -193,7 +253,9 @@ export struct StarredPage {
                 subject: item.subject,
                 time: item.time,
                 unread: item.unread,
+                starred: true,
                 verificationCode: item.verificationCode,
+                onToggleStar: () => { this.cancelStar(item.id) },
                 onCardClick: () => { this.openDetail(item, index) }
               })
             }
@@ -217,8 +279,10 @@ export struct StarredPage {
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Off)
+        .attributeModifier(new MailScrollGestureModifier())
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
+        .maintainVisibleContentPosition(true)
         .onReachEnd(() => { if (!this.loadFailed) { this.loadMore() } })
         }
         .width('100%')

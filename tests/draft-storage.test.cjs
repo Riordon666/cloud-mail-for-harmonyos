@@ -128,10 +128,24 @@ test('registered active editor is flushed and never retained after unregister', 
   h.DraftService.unregisterEditor(flush); h.DraftService.flushActiveEditor(); assert.equal(calls, 1);
 });
 
-test('corrupt storage is preserved and further writes are blocked', () => {
+test('one corrupt draft is preserved without blocking healthy drafts or new messages', () => {
   const h = harness(); h.files.set('/private/files/mail-drafts-v2/18.json', '{broken'); h.reboot();
-  assert.equal(h.storage.get('draftStorageError'), true); assert.throws(() => h.DraftService.saveDraft(h.draft()));
+  assert.equal(h.storage.get('draftStorageError'), false);
+  assert.equal(h.storage.get('draftRecoveryCount'), 1);
+  assert.doesNotThrow(() => h.DraftService.saveDraft(h.draft()));
   assert.equal(h.files.get('/private/files/mail-drafts-v2/18.json'), '{broken');
+  assert.equal(h.DraftService.getDrafts().length, 1);
+  h.files.delete('/private/files/mail-drafts-v2/18.json');
+  h.DraftService.retryRecovery({ filesDir: '/private/files' });
+  assert.equal(h.storage.get('draftRecoveryCount'), 0);
+  assert.equal(h.DraftService.getDrafts().length, 1);
+});
+
+test('corrupt draft filename IDs remain reserved and cannot be overwritten by new drafts', () => {
+  const h = harness(); const reserved = Date.now() + 100000;
+  h.files.set('/private/files/mail-drafts-v2/' + reserved + '.json', '{broken'); h.reboot();
+  const nextId = h.DraftService.saveDraft(h.draft()); assert.ok(nextId > reserved);
+  assert.equal(h.files.get('/private/files/mail-drafts-v2/' + reserved + '.json'), '{broken');
 });
 
 function editorHarness() {
@@ -151,7 +165,7 @@ function editorHarness() {
     '../common/HttpClient': { ApiException },
     '../common/DraftService': h,
     '../common/DraftAttachmentStore': { DraftAttachmentStore: { readForSending: async () => {
-      if (actions.readFailure) throw new Error('missing'); return [];
+      if (actions.readFailure) throw new Error(typeof actions.readFailure === 'string' ? actions.readFailure : 'missing'); return [];
     } } },
     '../common/MailModels': {}, '@kit.CoreFileKit': {},
     '../common/MailService': { MailService: { send: async () => {
@@ -164,7 +178,7 @@ function editorHarness() {
   h.storage.set('appPathStack', { pop: () => {} });
   vm.runInNewContext(code, {
     exports: module.exports, module, require: name => { if (!(name in modules)) throw new Error('mock ' + name); return modules[name]; },
-    console, Scroller: class {}, setTimeout: () => 1, clearTimeout: () => {}, $r: id => ({ id }),
+    console, Error, Scroller: class {}, setTimeout: () => 1, clearTimeout: () => {}, $r: id => ({ id }),
     AppStorage: { get: k => h.storage.get(k) }
   });
   const context = {
@@ -194,6 +208,17 @@ test('missing attachment blocks sending but preserves the draft', async () => {
   const h = editorHarness(); h.actions.readFailure = true; await h.editor.sendEmail();
   assert.equal(h.actions.sends, 0); assert.equal(h.DraftService.getDrafts().length, 1);
   assert.equal(h.DraftService.getDrafts()[0].content, 'Body');
+});
+
+test('empty attachment blocks dispatch with a specific message and preserves the editable draft', async () => {
+  const h = editorHarness(); h.actions.readFailure = 'ATTACHMENT_EMPTY';
+  h.editor.attachments = [{ filename: 'empty.txt', storageName: '123-0.bin', size: 0, type: 'text/plain' }];
+  await h.editor.sendEmail();
+  assert.equal(h.actions.sends, 0);
+  assert.ok(h.actions.messages.includes('app.string.mailfix_attachment_empty'));
+  assert.equal(h.editor.uncertainSend, false);
+  assert.equal(h.DraftService.getDrafts()[0].sendState, '');
+  assert.equal(h.DraftService.getDrafts()[0].attachments[0].filename, 'empty.txt');
 });
 
 test('network send uncertainty survives restart and never retries without confirmation', async () => {

@@ -75,7 +75,11 @@ class LoginWebsitePayload {
 
 class AuthorizationRequest {
   authorizationCode: string
-  constructor(code: string) { this.authorizationCode = code }
+  targetInstanceId: string
+  constructor(code: string, targetInstanceId: string) {
+    this.authorizationCode = code
+    this.targetInstanceId = targetInstanceId
+  }
 }
 
 class MailboxLoginRequest {
@@ -186,11 +190,13 @@ export class LoginInstanceService {
     return PlatformApi.instances(LoginInstanceService.requirePlatformToken())
   }
 
-  static async loginHuawei(authorizationCode: string): Promise<LoginIdentityResult> {
+  static async loginHuawei(authorizationCode: string,
+    target: PlatformInstance = LoginInstanceService.defaultInstance()): Promise<LoginIdentityResult> {
+    LoginInstanceService.validateInstance(target)
     const epoch: number = ++LoginInstanceService.requestEpoch
     const revision: number = LoginInstanceService.sessionRevision()
     const response: ApiResponse = await ExternalHttpClient.post(Constants.CONTROL_API_URL,
-      '/api/platform/auth/huawei-anchor', JSON.stringify(new AuthorizationRequest(authorizationCode)))
+      '/api/platform/auth/huawei-anchor', JSON.stringify(new AuthorizationRequest(authorizationCode, target.instanceId)))
     if (response.data === null) {
       throw new ApiException(-1, '服务器未返回华为账号登录结果', false)
     }
@@ -198,7 +204,7 @@ export class LoginInstanceService {
     const identity: LoginIdentityResult = LoginInstanceService.parseIdentity(payload)
     LoginInstanceService.assertCurrent(epoch, '', revision)
     let anchorInstance: MailInstance | null = null
-    if (identity.anchorStatus === 'BOUND') {
+    if (identity.anchorStatus === 'BOUND' && LoginInstanceService.isAnchor(target)) {
       const anchorResponse: ApiResponse = await ExternalHttpClient.get(
         Constants.API_URL, '/my/loginUserInfo', identity.anchorToken)
       anchorInstance = LoginInstanceService.mailboxFromResponse(LoginInstanceService.defaultInstance(), anchorResponse)
@@ -261,7 +267,7 @@ export class LoginInstanceService {
     }
     const epoch: number = ++LoginInstanceService.requestEpoch
     const response: ApiResponse = await ExternalHttpClient.post(Constants.CONTROL_API_URL,
-      '/api/platform/auth/huawei-anchor', JSON.stringify(new AuthorizationRequest(authorizationCode)))
+      '/api/platform/auth/huawei-anchor', JSON.stringify(new AuthorizationRequest(authorizationCode, instanceId)))
     LoginInstanceService.assertCurrent(epoch, '', revision)
     if (expectedHuaweiId !== PlatformSessionService.getHuaweiUserId() ||
       mailboxToken !== SessionService.getToken() || instanceId !== SessionService.getActiveInstanceId() ||
@@ -277,7 +283,10 @@ export class LoginInstanceService {
       throw new ApiException(409, '华为账号与当前邮箱身份不一致，请切回原华为账号后重试', false)
     }
     let anchorInstance: MailInstance | null = null
-    if (identity.anchorStatus === 'BOUND') {
+    // A third-party mailbox needs the server-verified Huawei identity, not a refreshed
+    // primary mailbox. Do not let that unrelated service block its reauthorization.
+    // Never cache the new anchor credential until its mailbox identity is verified.
+    if (identity.anchorStatus === 'BOUND' && instanceId === InstanceRegistry.getDefaultInstanceId()) {
       const response: ApiResponse = await ExternalHttpClient.get(
         Constants.API_URL, '/my/loginUserInfo', identity.anchorToken)
       anchorInstance = LoginInstanceService.mailboxFromResponse(LoginInstanceService.defaultInstance(), response)
@@ -297,7 +306,7 @@ export class LoginInstanceService {
         SessionService.saveSession(identity.anchorToken, anchorInstance.localEmail,
           anchorInstance.localRole, anchorInstance.localRoleName, anchorInstance.accountId)
       }
-    } else {
+    } else if (identity.anchorStatus === 'UNBOUND') {
       const anchor: MailInstance | null = InstanceRegistry.find(InstanceRegistry.getDefaultInstanceId())
       if (anchor !== null && (anchor.localEmail !== '' || SessionService.getInstanceToken(anchor.instanceId) !== '')) {
         // UNBOUND is authoritative: discard only the invalid anchor, never the current external mailbox.

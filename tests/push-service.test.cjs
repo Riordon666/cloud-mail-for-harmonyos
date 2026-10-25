@@ -12,7 +12,10 @@ function runtime(saved = {}, launchWant = null, overrides = {}) {
     uploadGate: null, permissionGate: null, listener: null, disabledGuard: false, preferenceFailure: false,
     bindFailure: false, unbindFailure: false, flushFailure: false, localDeviceId: '',
     deviceMarkerFailure: false, loseUploadResponse: false, instanceId: 'riordon-cloud-mail',
-    mailboxToken: 'current-mailbox-session' }
+    mailboxToken: 'current-mailbox-session', subscriptions: null, gets: [],
+    mailboxes: new Map([['riordon-cloud-mail', { localEmail: 'owner@example.com', token: 'anchor-token' }]]),
+    cloudState: 'ACTIVE', cloudFailures: 0, statusFailure: false, subscriptionFailure: false,
+    corruptRegistration: false, instanceTokenFailure: '' }
   Object.assign(state, overrides)
   const modules = {}
   class ApiException extends Error { constructor(code) { super('API failure'); this.code = code } }
@@ -47,9 +50,20 @@ function runtime(saved = {}, launchWant = null, overrides = {}) {
       getToken: () => state.bearer, getHuaweiUserId: () => state.owner
     } },
     './SessionService': { SessionService: {
-      getActiveInstanceId: () => state.instanceId, getToken: () => state.mailboxToken
+      getActiveInstanceId: () => state.instanceId, getToken: () => state.mailboxToken,
+      getInstanceToken: id => {
+        if (state.instanceTokenFailure === id) throw Error('secure store temporarily unavailable')
+        return state.mailboxes.get(id)?.token || ''
+      },
+      switchInstance: id => {
+        const mailbox = state.mailboxes.get(id)
+        if (!mailbox?.token) return false
+        state.instanceId = id; state.mailboxToken = mailbox.token; values.set('authEmail', mailbox.localEmail)
+        return true
+      }
     } },
-    './InstanceRegistry': { InstanceRegistry: { getDefaultInstanceId: () => 'riordon-cloud-mail' } },
+    './InstanceRegistry': { InstanceRegistry: { getDefaultInstanceId: () => 'riordon-cloud-mail',
+      find: id => state.mailboxes.get(id) || null } },
     './PushCredentialStore': { PushCredentialStore: {
       readDeviceId: () => state.localDeviceId,
       writeDeviceId: deviceId => {
@@ -58,10 +72,22 @@ function runtime(saved = {}, launchWant = null, overrides = {}) {
       },
       isDisabled: () => state.disabledGuard,
       setDisabled: disabled => { state.disabledGuard = disabled },
+      readSubscriptions: () => structuredClone(state.subscriptions),
+      writeSubscriptions: rows => {
+        if (state.subscriptionFailure) throw Error('secure consent save failed')
+        state.subscriptions = structuredClone(rows)
+      },
       read: () => structuredClone(state.credentials),
       write: rows => { state.credentials = structuredClone(rows) }
     } },
-    './ExternalHttpClient': { ExternalHttpClient: { post: async (_base, route, raw, bearer) => {
+    './ExternalHttpClient': { ExternalHttpClient: {
+      get: async (_base, route, bearer) => {
+        state.gets.push({ route, bearer })
+        if (state.offline || state.statusFailure) throw Error('status unavailable')
+        return { data: { state: state.cloudState, mode: state.instanceId === 'riordon-cloud-mail' ? 'direct' : 'poll',
+          checkedAt: Date.now(), lastSuccessAt: 123, nextRetryAt: 456,
+          failures: state.cloudFailures, pendingDeliveries: 2 } }
+      }, post: async (_base, route, raw, bearer) => {
       const body = JSON.parse(raw)
       state.posts.push({ route, body, bearer })
       if (state.offline) throw Error('offline')
@@ -69,7 +95,8 @@ function runtime(saved = {}, launchWant = null, overrides = {}) {
         if (state.uploadGate) await state.uploadGate
         if (state.loseUploadResponse) throw Error('registration response lost')
         return { data: { deviceId: body.deviceId, appProfileId: body.appProfileId,
-          unregisterToken: 'revocation-only-' + body.appProfileId, expiresAt: 'future' } }
+          unregisterToken: state.corruptRegistration ? 'incorrect-proof' : body.unregisterToken,
+          expiresAt: Date.now() + 86400000 } }
       }
       return { data: null }
     } } }
@@ -160,6 +187,33 @@ test('offline logout unbinds locally, keeps secure revocation and retries before
   assert.equal(r.state.posts.at(-1).bearer, undefined)
 })
 
+test('lost enrollment response followed by offline logout retains the pre-saved proof until anonymous revocation succeeds', async () => {
+  const r = runtime(); await r.flush(); r.state.loseUploadResponse = true
+  await assert.rejects(r.service.enable({}), /response lost/)
+  const enrollment = r.state.posts.find(row => row.route === '/v1/push/devices').body
+  assert.equal(r.state.credentials[0].unregisterToken, enrollment.unregisterToken)
+  r.state.offline = true; r.service.disableAll(); r.state.owner = ''; r.state.bearer = ''
+  await r.flush()
+  assert.equal(r.state.credentials.length, 1)
+  assert.equal(r.values.get('pushStatus'), 'pending_off')
+  r.state.offline = false; r.service.refresh(); await r.flush()
+  assert.deepEqual(r.state.credentials, [])
+  const revoke = r.state.posts.filter(row => row.route === '/v1/push/devices/revoke').at(-1)
+  assert.equal(revoke.body.appProfileId, enrollment.appProfileId)
+  assert.equal(revoke.body.unregisterToken, enrollment.unregisterToken)
+  assert.equal(revoke.bearer, undefined)
+})
+
+test('an invalid registration response cannot overwrite the pre-saved revocation proof', async () => {
+  const r = runtime(); await r.flush(); r.state.corruptRegistration = true
+  await assert.rejects(r.service.enable({}), /Invalid push registration/)
+  const enrollment = r.state.posts.find(row => row.route === '/v1/push/devices').body
+  assert.equal(r.state.credentials[0].unregisterToken, enrollment.unregisterToken)
+  assert.equal(r.values.get('pushStatus'), 'error')
+  r.service.disableAll(); await r.flush()
+  assert.deepEqual(r.state.credentials, [])
+})
+
 test('disabling despite preferences failure retains a separate secure off guard', async () => {
   const r = runtime(); await r.flush(); await r.service.enable({})
   r.state.preferenceFailure = true; r.state.offline = true
@@ -224,6 +278,8 @@ test('failed local unbinding stays durably pending until a later foreground retr
   const r = runtime(); await r.flush(); await r.service.enable({})
   r.state.unbindFailure = true; r.service.disable(); await r.flush()
   assert.ok(JSON.parse(r.prefs.get('pendingUnbind')).length > 0)
+  assert.ok(r.state.posts.some(row => row.route === '/v1/push/devices/revoke'))
+  assert.deepEqual(r.state.credentials, [])
   assert.equal(r.state.disabledGuard, true)
   r.state.unbindFailure = false; r.service.refresh(); await r.flush()
   assert.deepEqual(JSON.parse(r.prefs.get('pendingUnbind')), [])
@@ -279,15 +335,18 @@ test('lost enrollment response retains only the proven local device identity for
   await assert.rejects(source.service.enable({}))
   const uploaded = source.state.posts[0].body
   assert.equal(source.state.localDeviceId, uploaded.deviceId)
-  assert.deepEqual(source.state.credentials, [])
+  assert.equal(source.state.credentials.length, 1)
+  assert.equal(source.state.credentials[0].expiresAt, 0)
+  assert.equal(source.state.credentials[0].unregisterToken, uploaded.unregisterToken)
 
   const recovered = runtime(Object.fromEntries(source.prefs), null,
-    { localDeviceId: source.state.localDeviceId, uuid: 100 })
+    { localDeviceId: source.state.localDeviceId, uuid: 100, credentials: source.state.credentials,
+      subscriptions: source.state.subscriptions })
   await recovered.flush()
   assert.ok(recovered.state.unbinds.includes(uploaded.appProfileId))
   assert.equal(recovered.prefs.get('deviceId'), uploaded.deviceId)
   await recovered.service.enable({})
-  const replacement = recovered.state.posts[0].body
+  const replacement = recovered.state.posts.find(row => row.route === '/v1/push/devices').body
   assert.equal(replacement.deviceId, uploaded.deviceId)
   assert.notEqual(replacement.appProfileId, uploaded.appProfileId)
   assert.equal(recovered.values.get('pushStatus'), 'on')
@@ -406,7 +465,7 @@ test('ambiguous failure while revealing content pauses the profile instead of im
   assert.equal(r.service.currentProfileId(), '')
 })
 
-test('preview updates cannot commit or enroll after an instance change while uploading', async () => {
+test('preview updates stay attached to the authorized mailbox when another instance is viewed', async () => {
   const r = runtime(); await r.flush(); await r.service.enable({})
   let release
   r.state.uploadGate = new Promise(resolve => { release = resolve })
@@ -414,9 +473,10 @@ test('preview updates cannot commit or enroll after an instance change while upl
   while (r.state.posts.length < 2) await new Promise(resolve => setImmediate(resolve))
   r.state.instanceId = 'another-instance'; r.service.refresh()
   assert.equal(r.values.get('pushEnabled'), false)
-  release(); await assert.rejects(saving); await r.flush()
+  release(); await saving; await r.flush()
   assert.equal(r.values.get('pushShowPreview'), true)
-  assert.ok(r.state.posts.some(item => item.route === '/v1/push/devices/revoke'))
+  assert.equal(r.state.posts.some(item => item.route === '/v1/push/devices/revoke'), false)
+  assert.equal(r.state.subscriptions[0].showPreview, false)
 })
 
 test('cloud polling requires explicit consent for the exact current instance and mailbox', async () => {
@@ -450,7 +510,7 @@ test('an instance change while notification permission is pending invalidates cl
   assert.equal(r.state.getToken, 0)
 })
 
-test('switching instance or local mailbox immediately disables the old scope and resets preview consent', async () => {
+test('view switching preserves consent while a replaced local mailbox retires the old scope', async () => {
   for (const change of ['instance', 'mailbox']) {
     const r = runtime(); await r.flush(); await r.service.enable({}); await r.service.setShowPreview(false)
     const profile = r.service.currentProfileId()
@@ -461,10 +521,90 @@ test('switching instance or local mailbox immediately disables the old scope and
     assert.equal(r.values.get('pushEnabled'), false)
     assert.equal(r.values.get('pushShowPreview'), true)
     await r.flush()
-    assert.ok(r.state.unbinds.includes(profile))
+    assert.equal(r.state.unbinds.includes(profile), change === 'mailbox')
     r.state.offline = false; r.service.refresh(); await r.flush()
-    assert.deepEqual(r.state.credentials, [])
+    assert.equal(r.state.credentials.length, change === 'mailbox' ? 0 : 1)
   }
+})
+
+test('two mailboxes keep independent profiles and preview preferences; disabling one leaves the other active', async () => {
+  const r = runtime(); await r.flush(); await r.service.enable({}); await r.service.setShowPreview(false)
+  const anchorProfile = r.service.currentProfileId()
+  r.state.mailboxes.set('third-party', { localEmail: 'third@example.com', token: 'third-token' })
+  r.state.instanceId = 'third-party'; r.state.mailboxToken = 'third-token'; r.values.set('authEmail', 'third@example.com')
+  r.service.refresh(); await r.flush()
+  assert.equal(r.values.get('pushEnabled'), false)
+  await r.service.enable({}, true, 'third-party', 'third@example.com')
+  assert.equal(r.state.credentials.length, 2)
+  assert.ok(r.state.posts.filter(row => row.route === '/v1/push/devices').every(row => row.body.multiMailbox === true))
+  const thirdProfile = r.service.currentProfileId()
+  r.service.disable(); await r.flush()
+  assert.ok(r.state.unbinds.includes(thirdProfile))
+  assert.equal(r.state.unbinds.includes(anchorProfile), false)
+  const target = { openMode: 'inbox', profileId: anchorProfile, instanceId: 'riordon-cloud-mail',
+    ownerEmail: 'owner@example.com', accountId: 0, emailId: 8 }
+  assert.equal(r.service.activateOpenTarget({ ...target, profileId: 'forged' }), false)
+  assert.equal(r.service.activateOpenTarget(target), true)
+  assert.equal(r.values.get('pushShowPreview'), false)
+  r.service.disableAll(); await r.flush()
+  assert.deepEqual(r.state.credentials, [])
+})
+
+test('manual retry bypasses heartbeat throttle and surfaces auth-required without endless automatic re-registration', async () => {
+  const r = runtime(); await r.flush(); await r.service.enable({})
+  const uploads = r.state.posts.length
+  r.state.cloudState = 'AUTH_REQUIRED'
+  r.service.subscriptions[0].lastStatusCheck = 0
+  r.service.refresh(); await r.flush()
+  assert.equal(r.values.get('pushStatus'), 'auth_required')
+  assert.equal(r.state.posts.length, uploads)
+  r.service.refresh(true); await r.flush()
+  assert.equal(r.state.posts.length, uploads + 1)
+  assert.equal(r.values.get('pushStatus'), 'auth_required')
+  r.state.cloudState = 'ACTIVE'; r.state.cloudFailures = 3
+  r.service.refresh(true); await r.flush()
+  assert.equal(r.values.get('pushStatus'), 'retrying')
+  assert.equal(r.values.get('pushFailures'), 3)
+  assert.equal(r.values.get('pushPendingDeliveries'), 2)
+})
+
+test('a temporarily unreadable inactive mailbox token does not erase consent or block healthy mailbox synchronization', async () => {
+  const r = runtime(); await r.flush(); await r.service.enable({})
+  const anchorProfile = r.service.currentProfileId()
+  r.state.mailboxes.set('third-party', { localEmail: 'third@example.com', token: 'third-token' })
+  r.state.instanceId = 'third-party'; r.state.mailboxToken = 'third-token'; r.values.set('authEmail', 'third@example.com')
+  await r.service.enable({}, true, 'third-party', 'third@example.com')
+  const before = r.state.posts.length
+  r.state.instanceTokenFailure = 'riordon-cloud-mail'
+  assert.doesNotThrow(() => r.service.refresh(true))
+  await r.flush()
+  assert.equal(r.state.subscriptions.length, 2)
+  assert.equal(r.state.posts.length, before + 1)
+  assert.equal(r.values.get('pushStatus'), 'on')
+  assert.equal(r.service.activateOpenTarget({ openMode: 'inbox', profileId: anchorProfile,
+    instanceId: 'riordon-cloud-mail', ownerEmail: 'owner@example.com', accountId: 0, emailId: 1 }), false)
+  r.state.instanceTokenFailure = ''; r.service.refresh(true); await r.flush()
+  assert.equal(r.service.subscriptions.find(row => row.profileId === anchorProfile).status, 'on')
+})
+
+test('successful enrollment with failed cloud status cannot report a healthy poller', async () => {
+  const r = runtime(); await r.flush(); r.state.statusFailure = true
+  await assert.rejects(r.service.enable({}))
+  assert.equal(r.values.get('pushEnabled'), true)
+  assert.equal(r.values.get('pushStatus'), 'error')
+  assert.equal(r.values.get('pushCheckedAt'), 0)
+  r.state.statusFailure = false; r.service.refresh(true); await r.flush()
+  assert.equal(r.values.get('pushStatus'), 'on')
+})
+
+test('secure v2 empty consent overrides legacy enabled preferences on restart', async () => {
+  const r = runtime({ deviceId: 'device', owner: 'owner-a', profileId: 'legacy-profile',
+    enabled: true, instanceId: 'riordon-cloud-mail', mailboxOwner: 'owner@example.com' }, null,
+  { subscriptions: [], credentials: [{ deviceId: 'device', appProfileId: 'legacy-profile', unregisterToken: 'revoke-proof' }] })
+  await r.flush()
+  assert.equal(r.values.get('pushEnabled'), false)
+  assert.equal(r.state.posts.some(row => row.route === '/v1/push/devices'), false)
+  assert.deepEqual(r.state.credentials, [])
 })
 
 test('inbox notification mode accepts no guessed account ID while retaining all scope checks', async () => {

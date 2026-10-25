@@ -10,6 +10,12 @@ import { RequestScope } from '../common/RequestScope'
 
 @Component
 export struct RegistrationCodePage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
+  @State isSubmitting: boolean = false
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('registrationCodeRevision') @Watch('onCodeRevision') codeRevision: number = 0
@@ -21,6 +27,12 @@ export struct RegistrationCodePage {
   @State generateCount: string = '1'
   @State expiryDays: string = '30'
   @State isGenerating: boolean = false
+  @State isLoading: boolean = false
+  @State loadFailed: boolean = false
+  @State visibleCount: number = 50
+  @State keyword: string = ''
+  @State usedFilter: number = -1
+  private searchTimer: number = -1
   @State selectedRoleId: string = 'user'
   @State deleteCodeId: number = 0
   @State deleteCodeValue: string = ''
@@ -37,11 +49,15 @@ export struct RegistrationCodePage {
   aboutToDisappear(): void {
     this.visible = false
     this.requestGate.cancel()
+    clearTimeout(this.searchTimer)
   }
 
   private onSessionChanged(): void {
     this.requestGate.cancel()
     this.codeList = []
+    this.visibleCount = 50
+    this.keyword = ''
+    this.usedFilter = -1
     this.roleList = []
     this.showGenerateDialog = false
     this.closeDeleteDialog()
@@ -55,31 +71,32 @@ export struct RegistrationCodePage {
   }
 
   private onRoleRevision(): void {
+    this.roleList = []
     this.refreshData()
   }
 
   build() {
     HdsNavDestination() {
       if (this.authRole !== 'admin') {
-        EmptyState({ icon: $r('sys.symbol.doc'), message: '仅管理员可访问注册码管理' })
+        EmptyState({ icon: $r('sys.symbol.doc'), message: this.text($r('app.string.review_ui_only_administrators_can_manage_registration_codes')) })
       } else {
         Stack({ alignContent: Alignment.TopStart }) {
           Scroll(this.scroller) {
             Column({ space: Constants.GAP_MEDIUM }) {
               Row() {
                 Column() {
-                  Text('注册码管理')
+                  Text(this.text($r('app.string.review_ui_registration_codes')))
                     .fontSize(Constants.FONT_SIZE_TITLE)
                     .fontWeight(FontWeight.Bold)
                     .fontColor($r('app.color.text_primary'))
-                  Text('批量生成与分配新用户角色，已使用记录会保留在列表中。')
+                  Text(this.text($r('app.string.review_ui_generate_codes_and_assign_roles_filter_by_remaining_uses_records_')))
                     .fontSize(Constants.FONT_SIZE_COMMON)
                     .fontColor($r('app.color.text_secondary'))
                     .margin({ top: 4 })
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
-                Button('批量生成', { type: ButtonType.Capsule, stateEffect: true })
+                Button(this.text($r('app.string.review_ui_generate_batch')), { type: ButtonType.Capsule, stateEffect: true })
                   .enabled(!this.isGenerating && this.roleList.length > 0)
                   .height(40)
                   .fontSize(Constants.FONT_SIZE_SMALL)
@@ -89,16 +106,44 @@ export struct RegistrationCodePage {
               }
               .width('100%')
 
-              if (this.codeList.length === 0) {
-                EmptyState({ icon: $r('sys.symbol.doc'), message: '暂无注册码', iconSize: 40 })
+              TextInput({ placeholder: $r('app.string.review_code_search'), text: this.keyword })
+                .onChange((value: string) => {
+                  this.keyword = value
+                  this.requestGate.cancel()
+                  this.codeList = []
+                  this.isLoading = true
+                  clearTimeout(this.searchTimer)
+                  this.searchTimer = setTimeout(() => { this.refreshData() }, 300)
+                })
+              Row({ space: Constants.GAP_SMALL }) {
+                this.UsageFilter(-1, $r('app.string.review_all'))
+                this.UsageFilter(0, $r('app.string.review_code_unused'))
+                this.UsageFilter(1, $r('app.string.review_code_used'))
+              }.width('100%')
+              Text($r('app.string.review_code_filter_scope', this.codeList.length))
+                .fontSize(Constants.FONT_SIZE_SMALL).fontColor($r('app.color.text_secondary'))
+              if (this.loadFailed) {
+                Text($r('app.string.review_codes_failed')).fontColor($r('app.color.danger'))
+              }
+              if (this.getFilteredCodes().length === 0 && !this.isLoading) {
+                EmptyState({ icon: $r('sys.symbol.doc'), message: this.text($r('app.string.review_ui_no_matching_registration_codes')), iconSize: 40 })
                   .height(220)
               } else {
                 Column({ space: Constants.GAP_SMALL }) {
-                  ForEach(this.codeList, (item: RegistrationCode) => {
+                  ForEach(this.getFilteredCodes().slice(0, this.visibleCount), (item: RegistrationCode) => {
                     this.CodeCard(item)
                   }, (item: RegistrationCode): string => item.id.toString())
                 }
                 .width('100%')
+              }
+              if (this.getFilteredCodes().length > this.visibleCount || this.loadFailed || this.isLoading) {
+                Button(this.isLoading ? $r('app.string.admin_loading') : $r('app.string.admin_loading_more'))
+                  .enabled(!this.isLoading)
+                  .onClick(() => {
+                    if (this.loadFailed) { this.refreshData() } else { this.visibleCount += 50 }
+                  })
+              } else {
+                Text($r('app.string.admin_all_loaded')).fontColor($r('app.color.text_secondary'))
               }
               Blank().height(24)
             }
@@ -122,15 +167,15 @@ export struct RegistrationCodePage {
       }
     }
     .titleBar({
-      content: { title: { mainTitle: '注册码管理' } },
+      content: { title: { mainTitle: this.text($r('app.string.review_ui_registration_codes')) } },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: true,
       style: {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -153,6 +198,21 @@ export struct RegistrationCodePage {
   }
 
   @Builder
+  private UsageFilter(value: number, label: Resource) {
+    Button(label)
+      .fontColor(this.usedFilter === value ? $r('sys.color.icon_on_primary') : $r('app.color.text_secondary'))
+      .backgroundColor(this.usedFilter === value ? $r('app.color.primary') : $r('app.color.card'))
+      .onClick(() => { this.usedFilter = value; this.visibleCount = 50 })
+  }
+
+  private getFilteredCodes(): RegistrationCode[] {
+    const keyword: string = this.keyword.trim().toLowerCase()
+    return this.codeList.filter((item: RegistrationCode) =>
+      (this.usedFilter < 0 || item.used === (this.usedFilter === 1)) &&
+      (keyword === '' || item.code.toLowerCase().startsWith(keyword)))
+  }
+
+  @Builder
   private CodeCard(item: RegistrationCode) {
     Column({ space: Constants.GAP_SMALL }) {
       Row() {
@@ -161,7 +221,7 @@ export struct RegistrationCodePage {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .layoutWeight(1)
-        Text(item.used ? '已使用' : '未使用')
+        Text(item.used ? this.text($r('app.string.review_ui_uses_exhausted')) : this.text($r('app.string.review_ui_uses_remaining')))
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor(item.used ? $r('app.color.text_tertiary') : $r('app.color.primary'))
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
@@ -169,21 +229,22 @@ export struct RegistrationCodePage {
           .backgroundColor($r('app.color.background'))
       }
       .width('100%')
-      Text('注册角色：' + this.getRoleName(item.roleId) + ' · 创建于 ' + item.createdAt)
+      Text(this.text($r('app.string.review_ui_role_5')) + this.getRoleName(item.roleId) + this.text($r('app.string.review_ui_created')) + item.createdAt)
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.text_secondary'))
         .width('100%')
-      if (item.used) {
-        Text('使用者：' + item.usedBy)
+      if (item.used && item.usedBy !== '') {
+        Text(this.text($r('app.string.review_ui_used_by')) + item.usedBy)
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
       }
-      Button('删除', { type: ButtonType.Normal, stateEffect: true })
+      Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
         .height(30)
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.danger'))
         .backgroundColor($r('app.color.background'))
+        .enabled(!this.isSubmitting)
         .onClick(() => { this.openDeleteDialog(item) })
     }
     .width('100%')
@@ -201,7 +262,7 @@ export struct RegistrationCodePage {
         .height('100%')
         .backgroundColor($r('app.color.overlay'))
       Column({ space: Constants.GAP_MEDIUM }) {
-        Text('批量生成注册码')
+        Text(this.text($r('app.string.review_ui_generate_registration_codes')))
           .fontSize(Constants.FONT_SIZE_TITLE)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
@@ -210,7 +271,7 @@ export struct RegistrationCodePage {
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
-        TextInput({ placeholder: '数量', text: this.generateCount })
+        TextInput({ placeholder: this.text($r('app.string.review_ui_quantity')), text: this.generateCount })
           .enabled(!this.isGenerating)
           .type(InputType.Number)
           .height(46)
@@ -233,7 +294,7 @@ export struct RegistrationCodePage {
           .backgroundColor($r('app.color.background'))
           .borderRadius(Constants.RADIUS_SMALL)
           .onChange((value: string) => { this.expiryDays = value })
-        Text('注册后角色')
+        Text(this.text($r('app.string.review_ui_role_after_registration')))
           .fontSize(Constants.FONT_SIZE_SUBTITLE)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
@@ -252,14 +313,14 @@ export struct RegistrationCodePage {
         }
         .width('100%')
         Row() {
-          Button('取消', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
             .onClick(() => { this.closeGenerateDialog() })
             .enabled(!this.isGenerating)
-          Button('生成', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_generate')), { type: ButtonType.Normal, stateEffect: true })
             .enabled(!this.isGenerating)
             .layoutWeight(1)
             .height(44)
@@ -289,28 +350,30 @@ export struct RegistrationCodePage {
         .height('100%')
         .backgroundColor($r('app.color.overlay'))
       Column({ space: Constants.GAP_MEDIUM }) {
-        Text('删除注册码')
+        Text(this.text($r('app.string.review_ui_delete_registration_code')))
           .fontSize(Constants.FONT_SIZE_TITLE)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('确定删除 ' + this.deleteCodeValue + ' 吗？')
+        Text(this.text($r('app.string.review_ui_delete_6')) + this.deleteCodeValue + this.text($r('app.string.review_ui_suffix_7')))
           .fontSize(Constants.FONT_SIZE_COMMON)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
         Row() {
-          Button('取消', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.closeDeleteDialog() })
-          Button('删除', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('sys.color.icon_on_primary'))
             .backgroundColor($r('app.color.danger'))
             .margin({ left: Constants.GAP_MEDIUM })
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.deleteCode() })
         }
         .width('100%')
@@ -327,16 +390,20 @@ export struct RegistrationCodePage {
   }
 
   private async refreshData(): Promise<void> {
+    clearTimeout(this.searchTimer)
     if (!this.visible || this.authRole !== 'admin') {
       return
     }
     const ticket: AdminRequestTicket = this.requestGate.start()
+    this.visibleCount = 50
+    this.isLoading = true
+    this.loadFailed = false
     try {
-      const codes: RegistrationCode[] = await AdminService.getRegistrationCodes()
+      const codes: RegistrationCode[] = await AdminService.getRegistrationCodes(this.keyword)
       if (!this.requestGate.isCurrent(ticket)) {
         return
       }
-      const roles: AdminRole[] = await AdminService.getRoles()
+      const roles: AdminRole[] = this.roleList.length > 0 ? this.roleList : await AdminService.getRoles()
       if (!this.requestGate.isCurrent(ticket)) {
         return
       }
@@ -344,8 +411,11 @@ export struct RegistrationCodePage {
       this.roleList = roles
     } catch (err) {
       if (this.requestGate.isCurrent(ticket)) {
-        this.showToast('加载注册码数据失败')
+        this.loadFailed = true
+        this.showToast(this.text($r('app.string.review_ui_could_not_load_registration_codes')))
       }
+    } finally {
+      if (this.requestGate.isCurrent(ticket)) { this.isLoading = false }
     }
   }
 
@@ -366,7 +436,7 @@ export struct RegistrationCodePage {
     }
     const count: number = Number(this.generateCount)
     if (!Number.isInteger(count) || count < 1 || count > 20) {
-      this.showToast('请输入正确的生成数量')
+      this.showToast(this.text($r('app.string.review_ui_enter_a_valid_quantity')))
       return
     }
     const scope: RequestScope = AdminRequestScope.capture()
@@ -380,7 +450,7 @@ export struct RegistrationCodePage {
       this.closeGenerateDialog()
       await this.refreshData()
       if (AdminRequestScope.isCurrent(scope)) {
-        this.showToast(result.success ? '注册码已生成' : result.message)
+        this.showToast(result.success ? this.text($r('app.string.review_ui_registration_codes_generated')) : result.message)
       }
     } finally {
       this.isGenerating = false
@@ -398,14 +468,22 @@ export struct RegistrationCodePage {
   }
 
   private async deleteCode(): Promise<void> {
-    const result: AdminResult = await AdminService.deleteRegistrationCode(this.deleteCodeId)
-    if (!result.success) {
-      this.showToast(result.message)
-      return
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.deleteRegistrationCode(this.deleteCodeId)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (!result.success) {
+        this.showToast(result.message)
+        return
+      }
+      this.closeDeleteDialog()
+      await this.refreshData()
+      this.showToast(this.text($r('app.string.review_ui_registration_code_deleted')))
+    } finally {
+      this.isSubmitting = false
     }
-    this.closeDeleteDialog()
-    await this.refreshData()
-    this.showToast('注册码已删除')
   }
 
   private getRoleName(roleId: string): string {
@@ -414,7 +492,7 @@ export struct RegistrationCodePage {
         return this.roleList[i].name
       }
     }
-    return '未知角色'
+    return this.text($r('app.string.review_ui_unknown_role'))
   }
 
   private getDefaultRoleId(): string {

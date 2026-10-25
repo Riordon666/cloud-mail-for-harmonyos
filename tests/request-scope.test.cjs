@@ -17,8 +17,9 @@ function loadSource(name, imports, storage) {
   const module = { exports: {} }
   new Function('require', 'module', 'exports', 'AppStorage', compiled)(
     (specifier) => {
-      if (specifier === './DiagnosticStore') return loadSource('DiagnosticStore', {})
+      if (specifier === './DiagnosticStore') return imports[specifier] || loadSource('DiagnosticStore', {})
       if (specifier === './DateTimeUtils') return loadSource('DateTimeUtils', {})
+      if (specifier === './HttpRequestPolicy') return loadSource('HttpRequestPolicy', imports)
       assert.ok(Object.hasOwn(imports, specifier), 'Unexpected import: ' + specifier)
       return imports[specifier]
     }, module, module.exports, storage)
@@ -39,11 +40,15 @@ function runtime(handlers) {
   const calls = []
   let destroyed = 0
   let cleared = 0
+  const diagnostics = loadSource('DiagnosticStore', {})
   const mocks = {
+    './DiagnosticStore': diagnostics,
+    '@kit.BasicServicesKit': { deviceInfo: { apiAvailable: () => false } },
     '@kit.NetworkKit': {
       http: {
         RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' },
         HttpDataType: { STRING: 'string' },
+        HttpProtocol: { HTTP1_1: 0 },
         createHttp: () => ({
           request: async (url, options) => {
             const index = calls.length
@@ -72,7 +77,7 @@ function runtime(handlers) {
   }
   const source = loadSource('HttpClient', mocks, { get: (key) => session[key] })
   return {
-    ...source, session, calls,
+    ...source, session, calls, DiagnosticStore: diagnostics.DiagnosticStore,
     get destroyed() { return destroyed },
     get cleared() { return cleared }
   }
@@ -85,6 +90,57 @@ function assertApiError(code, retryable) {
     return true
   }
 }
+
+for (const result of ['<html>Not found</html>', JSON.stringify({ code: 404 }), new ArrayBuffer(0)]) {
+  test('optional capability HTTP 404 is unsupported without a false diagnostic: ' + typeof result, async () => {
+    const app = runtime([() => ({ responseCode: 404, result })])
+    const res = await app.HttpClient.getOptional('/native/capabilities')
+    assert.equal(res.code, 404)
+    assert.equal(res.data, null)
+    assert.equal(app.calls.length, 1)
+    assert.equal(app.destroyed, 1)
+    assert.equal(app.cleared, 0)
+    assert.equal(app.DiagnosticStore.snapshot().length, 0)
+  })
+}
+
+test('ordinary GET 404 is still an error with diagnostics', async () => {
+  const app = runtime([() => response(404, null, 404)])
+  await assert.rejects(app.HttpClient.get('/email/detail'), assertApiError(404, false))
+  assert.equal(app.DiagnosticStore.snapshot()[0].httpStatus, 404)
+})
+
+for (const code of [401, 403, 503]) {
+  test('optional probes preserve HTTP ' + code + ' errors', async () => {
+    const handler = () => response(code, null, code)
+    const app = runtime([handler, handler])
+    await assert.rejects(app.HttpClient.getOptional('/native/capabilities'), assertApiError(code, code >= 500))
+    assert.equal(app.calls.length, code === 503 ? 2 : 1)
+    assert.equal(app.cleared, code === 401 ? 1 : 0)
+    assert.equal(app.DiagnosticStore.snapshot()[0].httpStatus, code)
+  })
+}
+
+test('optional HTTP 200 with invalid API content is not hidden', async () => {
+  const app = runtime([() => ({ responseCode: 200, result: '<html>login required</html>' })])
+  await assert.rejects(app.HttpClient.getOptional('/native/capabilities'), assertApiError(-3, false))
+  assert.equal(app.DiagnosticStore.snapshot().length, 1)
+})
+
+test('late optional 404 is cancelled after account switch', async () => {
+  const app = runtime([(session) => { session.sessionRevision++; return response(404, null, 404) }])
+  await assert.rejects(app.HttpClient.getOptional('/native/capabilities'), assertApiError(-2, false))
+  assert.equal(app.cleared, 0)
+  assert.equal(app.DiagnosticStore.snapshot().length, 0)
+})
+
+test('optional endpoint transport failures remain diagnosed and limited to one retry', async () => {
+  const handler = () => { const error = new Error('timeout'); error.code = 2300028; throw error }
+  const app = runtime([handler, handler])
+  await assert.rejects(app.HttpClient.getOptional('/native/capabilities'), assertApiError(-1, true))
+  assert.equal(app.calls.length, 2)
+  assert.equal(app.DiagnosticStore.snapshot().length, 2)
+})
 
 test('scope comparison includes instance, address, token, email, and session generation', () => {
   const values = ['a', 'https://a.example/api', 'test-token', 'member@a.example', 3]

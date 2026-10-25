@@ -27,8 +27,33 @@ export class MailListDataSource implements IDataSource {
   }
 
   setData(data: MailItem[]): void {
-    this.dataList = data
-    this.notifyDataReload()
+    if (this.dataList.length === 0 || data.length === 0) {
+      this.dataList = data.slice()
+      this.notifyDataReload()
+      return
+    }
+    const retained: Set<number> = new Set<number>()
+    data.forEach((item: MailItem) => { retained.add(item.id) })
+    for (let index = this.dataList.length - 1; index >= 0; index--) {
+      if (!retained.has(this.dataList[index].id)) {
+        this.dataList.splice(index, 1)
+        this.notifyDataDelete(index)
+      }
+    }
+    for (let index = 0; index < data.length; index++) {
+      const item: MailItem = data[index]
+      if (index < this.dataList.length && this.dataList[index].id === item.id) {
+        if (this.dataList[index] !== item) {
+          this.dataList[index] = item
+          this.notifyDataChange(index)
+        }
+      } else {
+        const previous: number = this.dataList.findIndex((current: MailItem) => current.id === item.id)
+        if (previous >= 0) { this.dataList.splice(previous, 1); this.notifyDataDelete(previous) }
+        this.dataList.splice(index, 0, item)
+        this.notifyDataAdd(index)
+      }
+    }
   }
 
   appendData(data: MailItem[]): void {

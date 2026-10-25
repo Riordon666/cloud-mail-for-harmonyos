@@ -1,7 +1,8 @@
 ﻿import { http } from '@kit.NetworkKit'
 
 import { ApiException, ApiResponse } from './HttpClient'
-import { DiagnosticStore } from './DiagnosticStore'
+import { DiagnosticRetryOutcome, DiagnosticStore } from './DiagnosticStore'
+import { HttpRequestPolicy } from './HttpRequestPolicy'
 
 export class ExternalHttpClient {
   static async get(baseUrl: string, path: string, token: string = ''): Promise<ApiResponse> {
@@ -22,54 +23,34 @@ export class ExternalHttpClient {
 
   private static async request(baseUrl: string, path: string, method: http.RequestMethod, body: string,
     token: string): Promise<ApiResponse> {
+    try {
+      return await ExternalHttpClient.requestOnce(baseUrl, path, method, body, token)
+    } catch (err) {
+      if (method === http.RequestMethod.GET && err instanceof ApiException &&
+        HttpRequestPolicy.canReconnect(err.sdkCode)) {
+        DiagnosticStore.retryResult(err.diagnosticId, DiagnosticRetryOutcome.PENDING)
+        try {
+          const response: ApiResponse = await ExternalHttpClient.requestOnce(baseUrl, path, method, body, token, true)
+          DiagnosticStore.retryResult(err.diagnosticId, DiagnosticRetryOutcome.RECOVERED)
+          return response
+        } catch (retryError) {
+          DiagnosticStore.retryResult(err.diagnosticId, DiagnosticRetryOutcome.FAILED)
+          throw (retryError as Error)
+        }
+      }
+      throw (err as Error)
+    }
+  }
+
+  private static async requestOnce(baseUrl: string, path: string, method: http.RequestMethod, body: string,
+    token: string, reconnect: boolean = false): Promise<ApiResponse> {
     const request: http.HttpRequest = http.createHttp()
+    const started: number = Date.now()
     const url: string = ExternalHttpClient.createUrl(baseUrl, path)
     let status: number = 0
     try {
-      let response: http.HttpResponse
-      if (token !== '') {
-        if (body === '') {
-          response = await request.request(url, {
-            method: method,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json', 'Authorization': token }
-          })
-        } else {
-          response = await request.request(url, {
-            method: method,
-            extraData: body,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': token }
-          })
-        }
-      } else {
-        if (body === '') {
-          response = await request.request(url, {
-            method: method,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json' }
-          })
-        } else {
-          response = await request.request(url, {
-            method: method,
-            extraData: body,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json', 'Content-Type': 'application/json' }
-          })
-        }
-      }
+      const response: http.HttpResponse = await request.request(url,
+        HttpRequestPolicy.options(method, body, token, reconnect))
       status = response.responseCode
       const content: string = response.result as string
       const headerText: string = JSON.stringify(response.header).toLowerCase()
@@ -99,11 +80,14 @@ export class ExternalHttpClient {
       return apiResponse
     } catch (err) {
       if (err instanceof ApiException) {
-        DiagnosticStore.request(err.diagnosticId, 'external', method, path, status)
+        DiagnosticStore.request(err.diagnosticId, 'external', method, path, status, 0,
+          Math.max(0, Date.now() - started), reconnect ? 2 : 1)
         throw err
       }
       const failure: ApiException = new ApiException(-1, '无法连接邮箱服务，请检查地址和网络', true)
-      DiagnosticStore.request(failure.diagnosticId, 'external', method, path, status, DiagnosticStore.errorCode(err))
+      failure.sdkCode = DiagnosticStore.errorCode(err)
+      DiagnosticStore.request(failure.diagnosticId, 'external', method, path, status, failure.sdkCode,
+        Math.max(0, Date.now() - started), reconnect ? 2 : 1)
       throw failure
     } finally {
       request.destroy()

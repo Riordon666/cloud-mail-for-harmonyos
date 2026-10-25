@@ -2,7 +2,7 @@
   deviceId: string = ''
   appProfileId: string = ''
   unregisterToken: string = ''
-  expiresAt: string = ''
+  expiresAt: number = 0
 }
 
 export class PushDeviceRequest {
@@ -12,8 +12,35 @@ export class PushDeviceRequest {
   enabled: boolean = true
   showPreview: boolean = true
   instanceId: string = ''
+  multiMailbox: boolean = true
+  unregisterToken: string = ''
   cloudPollConsent: boolean | undefined = undefined
   mailboxToken: string | undefined = undefined
+}
+
+// Consent is tied to an owner and mailbox, not to the currently visible tab.
+// These records are stored in AssetStore, never restored from preferences alone.
+export class PushSubscription {
+  owner: string = ''
+  profileId: string = ''
+  instanceId: string = ''
+  mailboxOwner: string = ''
+  showPreview: boolean = true
+  cloudPollConsent: boolean = false
+  lastSync: number = 0
+  lastStatusCheck: number = 0
+  status: string = 'syncing'
+  cloud: PushCloudStatus = new PushCloudStatus()
+}
+
+export class PushCloudStatus {
+  state: string = ''
+  mode: string = ''
+  lastSuccessAt: number = 0
+  nextRetryAt: number = 0
+  failures: number = 0
+  pendingDeliveries: number = 0
+  checkedAt: number = 0
 }
 
 export class PushRevokeRequest {

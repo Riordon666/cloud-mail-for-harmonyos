@@ -1,7 +1,8 @@
 ﻿import { http } from '@kit.NetworkKit'
 import { SessionService } from './SessionService'
 import { RequestScope } from './RequestScope'
-import { DiagnosticStage, DiagnosticStore } from './DiagnosticStore'
+import { DiagnosticRetryOutcome, DiagnosticStage, DiagnosticStore } from './DiagnosticStore'
+import { HttpRequestPolicy } from './HttpRequestPolicy'
 
 export class ApiResponse {
   code: number = -1
@@ -14,6 +15,7 @@ export class ApiException extends Error {
   message: string
   retryable: boolean
   diagnosticId: string
+  sdkCode: number = 0
 
   constructor(code: number, message: string, retryable: boolean) {
     super(message)
@@ -37,6 +39,11 @@ export class QueryParameter {
 export class HttpClient {
   static async get(path: string, requiresAuthorization: boolean = true): Promise<ApiResponse> {
     return HttpClient.request(path, http.RequestMethod.GET, '', requiresAuthorization, '')
+  }
+
+  // Explicit capability probes may be absent on older servers. Other failures still throw and are recorded.
+  static async getOptional(path: string): Promise<ApiResponse> {
+    return HttpClient.request(path, http.RequestMethod.GET, '', true, '', true)
   }
 
   static async post(path: string, body: string, requiresAuthorization: boolean = true): Promise<ApiResponse> {
@@ -66,19 +73,26 @@ export class HttpClient {
   }
 
   private static async request(path: string, method: http.RequestMethod, body: string, requiresAuthorization: boolean,
-    tokenOverride: string): Promise<ApiResponse> {
+    tokenOverride: string, allowNotFound: boolean = false): Promise<ApiResponse> {
     const scope: RequestScope = HttpClient.captureScope()
     const token: string = tokenOverride === '' ? scope.token : tokenOverride
     const url: string = HttpClient.createUrl(scope.apiBaseUrl, path)
     let lastError: ApiException | null = null
     const retryTimes: number = method === http.RequestMethod.GET ? 2 : 1
     for (let attempt = 0; attempt < retryTimes; attempt++) {
-      HttpClient.ensureCurrentScope(scope)
       try {
-        const result: ApiResponse = await HttpClient.requestOnce(url, method, body, requiresAuthorization, token, scope)
         HttpClient.ensureCurrentScope(scope)
+        const reconnect: boolean = lastError !== null && HttpRequestPolicy.canReconnect(lastError.sdkCode)
+        const result: ApiResponse = await HttpClient.requestOnce(url, method, body, requiresAuthorization, token, scope,
+          reconnect, attempt + 1, allowNotFound)
+        HttpClient.ensureCurrentScope(scope)
+        if (lastError !== null) { DiagnosticStore.retryResult(lastError.diagnosticId, DiagnosticRetryOutcome.RECOVERED) }
         return result
       } catch (err) {
+        if (lastError !== null) {
+          DiagnosticStore.retryResult(lastError.diagnosticId, err instanceof ApiException && err.code === -2 ?
+            DiagnosticRetryOutcome.CANCELLED : DiagnosticRetryOutcome.FAILED)
+        }
         if (err instanceof ApiException) {
           lastError = err
           if (!err.retryable) {
@@ -87,63 +101,29 @@ export class HttpClient {
         } else {
           lastError = new ApiException(-1, '网络连接失败，请检查网络后重试', true)
         }
+        if (attempt + 1 < retryTimes) { DiagnosticStore.retryResult(lastError.diagnosticId, DiagnosticRetryOutcome.PENDING) }
       }
     }
     throw lastError === null ? new ApiException(-1, '网络连接失败，请检查网络后重试', true) : lastError
   }
 
   private static async requestOnce(url: string, method: http.RequestMethod, body: string, requiresAuthorization: boolean,
-    token: string, scope: RequestScope): Promise<ApiResponse> {
+    token: string, scope: RequestScope, reconnect: boolean = false, attempt: number = 1,
+    allowNotFound: boolean = false): Promise<ApiResponse> {
     const request: http.HttpRequest = http.createHttp()
+    const started: number = Date.now()
     let status: number = 0
     try {
-      let response: http.HttpResponse
-      if (requiresAuthorization && token !== '') {
-        if (body === '') {
-          response = await request.request(url, {
-            method: method,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json', 'Authorization': token }
-          })
-        } else {
-          response = await request.request(url, {
-            method: method,
-            extraData: body,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': token }
-          })
-        }
-      } else {
-        if (body === '') {
-          response = await request.request(url, {
-            method: method,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json' }
-          })
-        } else {
-          response = await request.request(url, {
-            method: method,
-            extraData: body,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 10000,
-            readTimeout: 20000,
-            header: { 'Accept': 'application/json', 'Content-Type': 'application/json' }
-          })
-        }
-      }
+      const response: http.HttpResponse = await request.request(url,
+        HttpRequestPolicy.options(method, body, requiresAuthorization ? token : '', reconnect))
       status = response.responseCode
       // A late response must never update or log out a different instance/account.
       HttpClient.ensureCurrentScope(scope)
+      if (allowNotFound && method === http.RequestMethod.GET && response.responseCode === 404) {
+        const unavailable: ApiResponse = new ApiResponse()
+        unavailable.code = 404
+        return unavailable
+      }
       if (response.responseCode === 401) {
         HttpClient.clearOwnedSession(scope, requiresAuthorization, token)
         throw new ApiException(401, requiresAuthorization ? '登录已过期，请重新登录' :
@@ -169,13 +149,15 @@ export class HttpClient {
       return apiResponse
     } catch (err) {
       if (err instanceof ApiException) {
-        DiagnosticStore.request(err.diagnosticId, 'mail', method, url, status)
+        DiagnosticStore.request(err.diagnosticId, 'mail', method, url, status, 0, Math.max(0, Date.now() - started), attempt)
         throw err
       }
       HttpClient.ensureCurrentScope(scope)
       console.error('http request failed')
       const failure: ApiException = new ApiException(-1, '网络连接失败，请检查网络后重试', true)
-      DiagnosticStore.request(failure.diagnosticId, 'mail', method, url, status, DiagnosticStore.errorCode(err))
+      failure.sdkCode = DiagnosticStore.errorCode(err)
+      DiagnosticStore.request(failure.diagnosticId, 'mail', method, url, status, failure.sdkCode,
+        Math.max(0, Date.now() - started), attempt)
       throw failure
     } finally {
       request.destroy()

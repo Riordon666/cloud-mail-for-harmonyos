@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHmac, generateKeyPairSync, randomUUID, verify, constants } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync, randomUUID, verify, constants } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -67,10 +67,14 @@ function registration(overrides = {}) {
   return { deviceId: randomUUID(), appProfileId: randomUUID(), pushToken: 'synthetic-token-' + randomUUID(),
     enabled: true, ...overrides }
 }
+function legacyRevokeHash(device) {
+  const proof = createHmac('sha256', SECRET).update('push-revoke-v1\n' + device.deviceId + '\n' + device.appProfileId).digest('base64url')
+  return createHash('sha256').update(proof).digest('base64url')
+}
 function mail(id = '101', overrides = {}) {
   return { eventId: 'mail:' + id, emailId: id, accountId: '57', localUserId: '17', receivedAt: Date.now(), ...overrides }
 }
-async function fixture(t, respond = () => ({ code: '80000000' })) {
+async function fixture(t, respond = () => ({ code: '80000000' }), legacyDevice) {
   const calls = []
   let profileReadBarrier = null
   const options = { name: 'push-runtime', modules: true, script: bundle.outputFiles[0].text,
@@ -84,7 +88,7 @@ async function fixture(t, respond = () => ({ code: '80000000' })) {
         await profileReadBarrier(await request.json())
         return new miniflare.Response('{}')
       }
-      if (new URL(request.url).origin === 'https://external.push.test') {
+      if (/^external(?:-\d+)?\.push\.test$/.test(new URL(request.url).hostname)) {
         const data = new URL(request.url).pathname.endsWith('/my/loginUserInfo')
           ? { userId: '17', email: 'external@push.test' } : { list: [] }
         return new miniflare.Response(JSON.stringify({ code: 200, data }), { headers: { 'Content-Type': 'application/json' } })
@@ -112,19 +116,218 @@ async function fixture(t, respond = () => ({ code: '80000000' })) {
     assert.equal(response.status, 200)
     return (await response.json()).results
   }
-  const setup = await mf.dispatchFetch(CONTROL + '/__fixture', { method: 'POST', body: JSON.stringify({ migrations }) })
+  const setup = await mf.dispatchFetch(CONTROL + '/__fixture', { method: 'POST',
+    body: JSON.stringify({ migrations: legacyDevice ? migrations.slice(0, -1) : migrations }) })
   assert.equal(setup.status, 200)
   await query("INSERT INTO platform_user(platform_user_id,huawei_user_id,open_id) VALUES(1,'synthetic-1','open-1'),(2,'synthetic-2','open-2')")
   await query("INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES('riordon-cloud-mail','Anchor','https://anchor.push.test/api','anchor.push.test',1)")
   await query("INSERT INTO instance_binding(platform_user_id,instance_id,local_user_key,local_email) VALUES(1,'riordon-cloud-mail','17','owner@push.test'),(2,'riordon-cloud-mail','18','other@push.test')")
+  if (legacyDevice) {
+    const now = Date.now()
+    await query(`INSERT INTO push_device(app_profile_id,device_id,platform_user_id,binding_id,local_user_key,local_email,
+      push_token,token_hash,revoke_hash,status,created_at,updated_at,expires_at)
+      VALUES(?,?,1,1,'17','owner@push.test',?,'old-hash',?,'ACTIVE',?,?,?)`,
+      legacyDevice.appProfileId, legacyDevice.deviceId, legacyDevice.pushToken, legacyRevokeHash(legacyDevice), now, now, now + 86400000)
+    const upgraded = await mf.dispatchFetch(CONTROL + '/__fixture', { method: 'POST',
+      body: JSON.stringify({ migrations: migrations.slice(-1) }) })
+    assert.equal(upgraded.status, 200)
+  }
   const call = (path, body, authorization = session(), extraHeaders = {}) => mf.dispatchFetch(CONTROL + path,
     { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: authorization, ...extraHeaders }, body: JSON.stringify(body) })
   return { calls, query, call, drain: () => mf.dispatchFetch(CONTROL + '/__drain'),
+    status: (device, authorization = session()) => mf.dispatchFetch(CONTROL + '/v1/push/status?deviceId=' +
+      device.deviceId + '&appProfileId=' + device.appProfileId, { headers: { Authorization: authorization } }),
     enqueue: (event,instanceId,guard) => call('/__enqueue',{event,instanceId,guard}),
     pauseProfileRead(callback) { profileReadBarrier = callback },
     register: body => call('/v1/push/devices', body),
     event: body => call('/v1/push/events', body, 'Bearer ' + EVENT_SECRET) }
 }
+
+async function addExternal(f) {
+  await f.query("INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES('external','External','https://external.push.test/api','external.push.test',1)")
+  await f.query("INSERT INTO instance_binding(platform_user_id,instance_id,local_user_key,local_email) VALUES(1,'external','17','external@push.test')")
+}
+
+test('migration preserves an existing legacy subscription and its old-client heartbeat', async t => {
+  const device = registration()
+  const f = await fixture(t, undefined, device)
+  assert.deepEqual(await f.query('SELECT app_profile_id,push_token,multi_mailbox,last_success_at FROM push_device'),
+    [{ app_profile_id: device.appProfileId, push_token: device.pushToken, multi_mailbox: 0, last_success_at: 0 }])
+  assert.equal((await f.register(device)).status, 200)
+  assert.equal((await (await f.status(device)).json()).data.state, 'ACTIVE')
+})
+
+test('client-prepared revoke proof survives a lost registration response and cannot be replaced by a heartbeat', async t => {
+  const f = await fixture(t)
+  const device = registration({ unregisterToken: randomUUID() + randomUUID().slice(0, 7) })
+  const response = await f.register(device)
+  assert.equal(response.status, 200)
+  await response.body.cancel() // The client never learns anything from the registration response.
+  const before = await f.query('SELECT revoke_hash,updated_at FROM push_device')
+  assert.equal(before[0].revoke_hash, createHash('sha256').update(device.unregisterToken).digest('base64url'))
+  assert.equal((await f.register({ ...device, unregisterToken: randomUUID() })).status, 409)
+  const { unregisterToken, ...omitted } = device
+  assert.equal((await f.register(omitted)).status, 409)
+  assert.deepEqual(await f.query('SELECT revoke_hash,updated_at FROM push_device'), before)
+  assert.equal((await f.register(device)).status, 200)
+  assert.equal((await f.call('/v1/push/devices/revoke', { deviceId: device.deviceId,
+    appProfileId: device.appProfileId, unregisterToken }, '')).status, 200)
+  assert.deepEqual(await f.query('SELECT status,push_token FROM push_device'), [{ status: 'REVOKED', push_token: '' }])
+})
+
+test('a revoke before registration blocks only its exact proof and expires under bounded maintenance', async t => {
+  const f = await fixture(t)
+  const device = registration({ unregisterToken: randomUUID() })
+  const proof = { deviceId: device.deviceId, appProfileId: device.appProfileId, unregisterToken: device.unregisterToken }
+  assert.equal((await f.call('/v1/push/devices/revoke', { ...proof, unregisterToken: randomUUID() }, '')).status, 200)
+  assert.equal((await f.register(device)).status, 200) // A guessed secret cannot poison the real profile.
+  const pending = registration({ unregisterToken: randomUUID() })
+  assert.equal((await f.call('/v1/push/devices/revoke', { deviceId: pending.deviceId,
+    appProfileId: pending.appProfileId, unregisterToken: pending.unregisterToken }, '')).status, 200)
+  assert.equal((await f.register(pending)).status, 409)
+  assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_device'), [{ n: 1 }])
+  assert.equal(JSON.stringify(await f.query('SELECT * FROM push_registration_revocation')).includes(pending.unregisterToken), false)
+  await f.query('UPDATE push_registration_revocation SET expires_at=1')
+  await f.drain()
+  assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_registration_revocation'), [{ n: 0 }])
+  assert.equal((await f.register(pending)).status, 200)
+})
+
+test('revoke while first external registration validates its mailbox prevents a late device or credential commit', async t => {
+  const f = await fixture(t); await addExternal(f)
+  const device = registration({ instanceId: 'external', cloudPollConsent: true,
+    mailboxToken: 'synthetic-session', unregisterToken: randomUUID() })
+  let announceRead, releaseRead
+  const read = new Promise(resolve => { announceRead = resolve })
+  const resume = new Promise(resolve => { releaseRead = resolve })
+  f.pauseProfileRead(async () => { announceRead(); await resume })
+  const pending = f.call('/v1/push/devices', device, session(), { 'X-Test-Pause-Poll-Read': '1' })
+  await read
+  try {
+    assert.equal((await f.call('/v1/push/devices/revoke', { deviceId: device.deviceId,
+      appProfileId: device.appProfileId, unregisterToken: device.unregisterToken }, '')).status, 200)
+  } finally { releaseRead() }
+  assert.equal((await pending).status, 409)
+  assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_device'), [{ n: 0 }])
+  assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_poll_source'), [{ n: 0 }])
+})
+
+test('concurrent registration enforces ten profiles without retiring unrelated subscriptions or storing denied credentials', async t => {
+  const f = await fixture(t)
+  const anchor = registration({ multiMailbox: true })
+  await f.register(anchor)
+  const devices = []
+  for (let index = 1; index <= 10; index++) {
+    const id = 'external-' + index
+    await f.query('INSERT INTO mail_instance(instance_id,display_name,api_base_url,origin_host,created_by) VALUES(?,?,?,?,1)',
+      id, id, 'https://' + id + '.push.test/api', id + '.push.test')
+    await f.query("INSERT INTO instance_binding(platform_user_id,instance_id,local_user_key,local_email) VALUES(1,?,'17','external@push.test')", id)
+    devices.push({ ...anchor, appProfileId: randomUUID(), instanceId: id, cloudPollConsent: true, mailboxToken: 'synthetic-session' })
+  }
+  for (const device of devices.slice(0, 8)) assert.equal((await f.register(device)).status, 200)
+  const results = await Promise.all(devices.slice(8).map(device => f.register(device)))
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409])
+  assert.deepEqual(await f.query("SELECT COUNT(*) n FROM push_device WHERE status='ACTIVE'"), [{ n: 10 }])
+  assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_poll_source'), [{ n: 9 }])
+  assert.equal((await (await f.status(anchor)).json()).data.state, 'ACTIVE')
+})
+
+test('an in-flight new mailbox registration cannot rotate a shared device token backwards', async t => {
+  const f = await fixture(t); await addExternal(f)
+  const anchor = registration({ multiMailbox: true })
+  await f.register(anchor)
+  const external = { ...anchor, appProfileId: randomUUID(), instanceId: 'external',
+    cloudPollConsent: true, mailboxToken: 'synthetic-session' }
+  let announceRead, releaseRead
+  const read = new Promise(resolve => { announceRead = resolve })
+  const resume = new Promise(resolve => { releaseRead = resolve })
+  f.pauseProfileRead(async () => { announceRead(); await resume })
+  const pending = f.call('/v1/push/devices', external, session(), { 'X-Test-Pause-Poll-Read': '1' })
+  await read
+  const rotated = { ...anchor, pushToken: 'new-token-' + randomUUID() }
+  try { assert.equal((await f.register(rotated)).status, 200) } finally { releaseRead() }
+  assert.equal((await pending).status, 409)
+  assert.deepEqual(await f.query("SELECT push_token FROM push_device WHERE status='ACTIVE'"), [{ push_token: rotated.pushToken }])
+  assert.deepEqual(await f.query('SELECT * FROM push_poll_source'), [])
+  assert.equal((await f.register({ ...external, pushToken: rotated.pushToken })).status, 200)
+})
+
+test('multi-mailbox profiles share one device token, revoke independently, and legacy registration still replaces them', async t => {
+  const f = await fixture(t); await addExternal(f)
+  const anchor = registration({ multiMailbox: true })
+  const external = { ...anchor, appProfileId: randomUUID(), instanceId: 'external',
+    cloudPollConsent: true, mailboxToken: 'synthetic-external-session' }
+  assert.equal((await f.register(anchor)).status, 200)
+  assert.equal((await f.register(external)).status, 200)
+  assert.deepEqual(await f.query("SELECT COUNT(*) n FROM push_device WHERE status='ACTIVE'"), [{ n: 2 }])
+  const rotated = { ...anchor, pushToken: 'rotated-' + randomUUID() }
+  assert.equal((await f.register(rotated)).status, 200)
+  assert.deepEqual(await f.query("SELECT DISTINCT push_token FROM push_device WHERE status='ACTIVE'"), [{ push_token: rotated.pushToken }])
+  assert.equal((await f.call('/v1/push/devices/unregister', external)).status, 400)
+  assert.equal((await f.call('/v1/push/devices/unregister', { deviceId: external.deviceId, appProfileId: external.appProfileId })).status, 200)
+  assert.equal((await (await f.status(anchor)).json()).data.state, 'ACTIVE')
+  const next = { ...external, appProfileId: randomUUID(), pushToken: rotated.pushToken }
+  assert.equal((await f.register(next)).status, 200)
+  const legacy = registration({ deviceId: anchor.deviceId, pushToken: rotated.pushToken })
+  assert.equal((await f.register(legacy)).status, 200)
+  assert.deepEqual(await f.query("SELECT app_profile_id FROM push_device WHERE status='ACTIVE'"), [{ app_profile_id: legacy.appProfileId }])
+})
+
+test('concurrent multi-mailbox registrations keep both bindings and reject cross-owner/device token claims', async t => {
+  const f = await fixture(t); await addExternal(f)
+  const anchor = registration({ multiMailbox: true })
+  const external = { ...anchor, appProfileId: randomUUID(), instanceId: 'external', cloudPollConsent: true,
+    mailboxToken: 'synthetic-external-session' }
+  const replies = await Promise.all([f.register(anchor), f.register(external)])
+  assert.deepEqual(replies.map(response => response.status), [200, 200])
+  const foreignDevice = registration({ pushToken: anchor.pushToken, multiMailbox: true })
+  assert.equal((await f.register(foreignDevice)).status, 409)
+  assert.equal((await f.call('/v1/push/devices', { ...foreignDevice, deviceId: anchor.deviceId }, session(2))).status, 409)
+  const another = { ...external, appProfileId: randomUUID() }
+  assert.equal((await f.register(another)).status, 200)
+  assert.equal((await (await f.status(external)).json()).data.state, 'REVOKED')
+  assert.equal((await (await f.status(anchor)).json()).data.state, 'ACTIVE')
+})
+
+test('push status reveals only exact owner/device/profile health and observes auth-required, expiry and delivery', async t => {
+  const f = await fixture(t); await addExternal(f)
+  const anchor = registration({ multiMailbox: true })
+  assert.equal((await f.register(anchor)).status, 200)
+  assert.equal((await f.status(anchor, '')).status, 401)
+  for (const [candidate, auth] of [[anchor, session(2)], [{ ...anchor, deviceId: randomUUID() }, session()],
+    [{ ...anchor, appProfileId: randomUUID() }, session()]]) {
+    const response = await f.status(candidate, auth)
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).data.state, 'NOT_FOUND')
+  }
+  await f.event(mail('123456'))
+  let data = (await (await f.status(anchor)).json()).data
+  assert.equal(data.pendingDeliveries, 1)
+  assert.equal(data.mode, 'direct')
+  await f.drain()
+  data = (await (await f.status(anchor)).json()).data
+  assert.equal(data.pendingDeliveries, 0)
+  assert.ok(data.lastSuccessAt > 0)
+  const external = { ...anchor, appProfileId: randomUUID(), instanceId: 'external', cloudPollConsent: true,
+    mailboxToken: 'synthetic-external-session' }
+  await f.register(external)
+  await f.query('UPDATE push_poll_source SET last_success_at=100')
+  await f.query('UPDATE push_device SET last_success_at=200 WHERE app_profile_id=?', external.appProfileId)
+  assert.equal((await (await f.status(external)).json()).data.lastSuccessAt, 100)
+  await f.query("UPDATE push_poll_source SET status='AUTH_REQUIRED',encrypted_token='',token_hash='',failures=2,last_error_code='AUTH_REQUIRED'")
+  data = (await (await f.status(external)).json()).data
+  assert.equal(data.state, 'AUTH_REQUIRED')
+  assert.equal(data.mode, 'poll')
+  assert.equal(data.failures, 2)
+  assert.equal(data.nextRetryAt, 0)
+  assert.deepEqual(Object.keys(data).sort(), ['state','mode','lastSuccessAt','nextRetryAt','failures','pendingDeliveries','checkedAt'].sort())
+  assert.equal(JSON.stringify(data).includes('session'), false)
+  await f.query(`INSERT INTO push_webhook_config(instance_id,api_base_url,token_hash,status,created_by,updated_by,created_at,updated_at)
+    VALUES('external','https://external.push.test/api','fixture-webhook-key','ACTIVE',1,1,1,1)`)
+  assert.equal((await (await f.status(external)).json()).data.mode, 'webhook')
+  await f.query('UPDATE push_device SET expires_at=1 WHERE app_profile_id=?', external.appProfileId)
+  assert.equal((await (await f.status(external)).json()).data.state, 'EXPIRED')
+})
 
 test('workerd push authenticates routes, bounds JSON and refuses user-controlled ownership', async t => {
   const f = await fixture(t)
@@ -372,8 +575,8 @@ async function seedExternalSource(f) {
   const binding = (await f.query('SELECT binding_id FROM instance_binding WHERE instance_id=?', instanceId))[0].binding_id
   await f.query(`INSERT INTO push_device(app_profile_id,device_id,platform_user_id,binding_id,local_user_key,local_email,
     push_token,token_hash,revoke_hash,status,created_at,updated_at,expires_at)
-    VALUES(?,?,1,?,'17','external@push.test',?,?,'synthetic-revoke','ACTIVE',?,?,?)`,
-    device.appProfileId, device.deviceId, binding, device.pushToken, randomUUID(), now - 1000, now, now + 86400000)
+    VALUES(?,?,1,?,'17','external@push.test',?,?,?,'ACTIVE',?,?,?)`,
+    device.appProfileId, device.deviceId, binding, device.pushToken, randomUUID(), legacyRevokeHash(device), now - 1000, now, now + 86400000)
   const guard = { appProfileId: device.appProfileId, sourceVersion: randomUUID(), leaseId: randomUUID() }
   await f.query(`INSERT INTO push_poll_source(app_profile_id,binding_id,instance_id,platform_user_id,device_id,
     local_user_key,local_email,base_url,encrypted_token,token_hash,source_version,cursor_email_id,status,

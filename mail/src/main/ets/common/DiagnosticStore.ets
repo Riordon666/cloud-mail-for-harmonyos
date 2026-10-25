@@ -17,6 +17,14 @@ interface DiagnosticError {
   message?: string
 }
 
+export enum DiagnosticRetryOutcome {
+  NONE = '',
+  PENDING = 'retrying',
+  RECOVERED = 'recovered after retry',
+  FAILED = 'retry failed',
+  CANCELLED = 'retry cancelled after session change'
+}
+
 export class DiagnosticEntry {
   id: string = ''
   time: string = ''
@@ -26,6 +34,9 @@ export class DiagnosticEntry {
   request: string = ''
   httpStatus: number = 0
   nativeCode: number = 0
+  elapsedMs: number = -1
+  attempt: number = 0
+  retryOutcome: DiagnosticRetryOutcome = DiagnosticRetryOutcome.NONE
 }
 
 export class DiagnosticStore {
@@ -71,13 +82,21 @@ export class DiagnosticStore {
   }
 
   static request(id: string, channel: string, method: string, path: string, status: number,
-    nativeCode: number = 0): void {
+    nativeCode: number = 0, elapsedMs: number = -1, attempt: number = 1): void {
     const entry: DiagnosticEntry | undefined = DiagnosticStore.entries.find((item: DiagnosticEntry): boolean => item.id === id)
     if (entry === undefined) { return }
     entry.request = (channel === 'mail' ? 'mail' : 'external') + ' ' +
       (['GET', 'POST', 'PUT', 'DELETE'].includes(method) ? method : 'REQUEST') + ' ' + DiagnosticStore.route(path)
     entry.httpStatus = Number.isFinite(status) ? status : 0
     entry.nativeCode = Number.isFinite(nativeCode) ? nativeCode : 0
+    entry.elapsedMs = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? Math.round(elapsedMs) : -1
+    entry.attempt = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0
+  }
+
+  // Link only the original failure to its own retry; keep the failure as evidence.
+  static retryResult(id: string, outcome: DiagnosticRetryOutcome): void {
+    const entry: DiagnosticEntry | undefined = DiagnosticStore.entries.find((item: DiagnosticEntry): boolean => item.id === id)
+    if (entry !== undefined) { entry.retryOutcome = outcome }
   }
 
   // Only static route words are retained; host, query, fragments and dynamic IDs are excluded.
@@ -119,6 +138,9 @@ export class DiagnosticStore {
       copy.request = entry.request
       copy.httpStatus = entry.httpStatus
       copy.nativeCode = entry.nativeCode
+      copy.elapsedMs = entry.elapsedMs
+      copy.attempt = entry.attempt
+      copy.retryOutcome = entry.retryOutcome
       return copy
     })
   }
@@ -129,6 +151,9 @@ export class DiagnosticStore {
       if (entry.request !== '') { text += '\nRequest: ' + entry.request }
       if (entry.httpStatus !== 0) { text += '\nHTTP: ' + entry.httpStatus.toString() }
       if (entry.nativeCode !== 0) { text += '\nSDK: ' + entry.nativeCode.toString() }
+      if (entry.elapsedMs >= 0) { text += '\nElapsed: ' + entry.elapsedMs.toString() + ' ms' }
+      if (entry.attempt > 0) { text += '\nAttempt: ' + entry.attempt.toString() }
+      if (entry.retryOutcome !== DiagnosticRetryOutcome.NONE) { text += '\nOutcome: ' + entry.retryOutcome }
       if (entry.detail !== '') { text += '\nDetail: ' + entry.detail }
       return text
     }).join('\n\n')

@@ -1,5 +1,7 @@
 {
   "float": [
+    {"name": "title_blur_start", "value": "0vp"},
+    {"name": "title_blur_end", "value": "20vp"},
     {
       "name": "page_text_font_size",
       "value": "50fp"

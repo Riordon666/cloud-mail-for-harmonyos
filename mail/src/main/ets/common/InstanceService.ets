@@ -63,6 +63,12 @@ export class InstanceBindResult {
 }
 
 export class InstanceService {
+  private static platformRenewal: Promise<boolean> | null = null
+  private static renewalHuaweiId: string = ''
+  private static renewalRevision: number = -1
+  private static renewalAnchorToken: string = ''
+  private static renewalPlatformToken: string = ''
+
   static initialize(context: Context): void {
     PlatformSessionService.initialize(context)
   }
@@ -78,18 +84,43 @@ export class InstanceService {
     if (!forceRefresh && expectedHuaweiId !== '' && PlatformSessionService.getToken() !== '') {
       return true
     }
+    const revision: number = InstanceService.sessionRevision()
+    const defaultToken: string = SessionService.getInstanceToken(InstanceRegistry.getDefaultInstanceId())
+    if (InstanceService.platformRenewal !== null && expectedHuaweiId === InstanceService.renewalHuaweiId &&
+      revision === InstanceService.renewalRevision && defaultToken === InstanceService.renewalAnchorToken &&
+      PlatformSessionService.getToken() === InstanceService.renewalPlatformToken) {
+      return InstanceService.platformRenewal
+    }
     if (forceRefresh) {
       PlatformSessionService.invalidateToken()
     }
     const expectedPlatformToken: string = PlatformSessionService.getToken()
-    const revision: number = InstanceService.sessionRevision()
-    const defaultToken: string = SessionService.getInstanceToken(InstanceRegistry.getDefaultInstanceId())
     if (defaultToken === '') {
       if (SessionService.getToken() !== '') {
         PlatformSessionService.requireReauthorization()
       }
       return false
     }
+    const operation: Promise<boolean> = InstanceService.renewThroughAnchor(
+      expectedHuaweiId, expectedPlatformToken, revision, defaultToken)
+    InstanceService.platformRenewal = operation
+    InstanceService.renewalHuaweiId = expectedHuaweiId
+    InstanceService.renewalRevision = revision
+    InstanceService.renewalAnchorToken = defaultToken
+    InstanceService.renewalPlatformToken = expectedPlatformToken
+    return operation.finally(() => {
+      if (InstanceService.platformRenewal === operation) {
+        InstanceService.platformRenewal = null
+        InstanceService.renewalHuaweiId = ''
+        InstanceService.renewalRevision = -1
+        InstanceService.renewalAnchorToken = ''
+        InstanceService.renewalPlatformToken = ''
+      }
+    })
+  }
+
+  private static async renewThroughAnchor(expectedHuaweiId: string, expectedPlatformToken: string,
+    revision: number, defaultToken: string): Promise<boolean> {
     try {
       const payload: PlatformLoginPayload = await PlatformApi.loginThroughAnchor(defaultToken)
       if (expectedHuaweiId !== PlatformSessionService.getHuaweiUserId() ||
@@ -314,7 +345,7 @@ export class InstanceService {
     const ready: boolean = await InstanceService.ensurePlatformSession()
     if (revision !== InstanceService.sessionRevision() ||
       (initialHuaweiId !== '' && initialHuaweiId !== PlatformSessionService.getHuaweiUserId())) {
-      throw new ApiException(409, '邮箱或华为身份已变化，请重新操作', false)
+      throw new ApiException(-2, '邮箱或华为身份已变化，已取消原请求', false)
     }
     if (!ready) {
       throw new ApiException(401, PlatformSessionService.getHuaweiUserId() === '' ?
@@ -327,6 +358,9 @@ export class InstanceService {
       InstanceService.assertPlatformOwner(expectedHuaweiId, revision)
       return result
     } catch (err) {
+      // The success-path owner guard can enter this catch. Keep its cancellation
+      // instead of creating a second error for the same superseded request.
+      if (err instanceof ApiException && err.code === -2) { throw err }
       InstanceService.assertPlatformOwner(expectedHuaweiId, revision)
       if (!(err instanceof ApiException)) {
         throw new ApiException(-1, '平台服务请求失败，请稍后重试', true)
@@ -357,7 +391,9 @@ export class InstanceService {
 
   private static assertPlatformOwner(huaweiUserId: string, revision: number): void {
     if (huaweiUserId !== PlatformSessionService.getHuaweiUserId() || revision !== InstanceService.sessionRevision()) {
-      throw new ApiException(409, '邮箱或华为身份已变化，请重新操作', false)
+      // A late response is discarded, never accepted for the new owner/revision.
+      // Match HttpClient's normal scope-cancellation semantics, not an HTTP 409.
+      throw new ApiException(-2, '邮箱或华为身份已变化，已取消原请求', false)
     }
   }
 }

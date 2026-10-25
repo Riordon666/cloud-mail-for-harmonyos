@@ -9,8 +9,15 @@ import { EmptyState } from '../components/EmptyState'
 
 @Component
 export struct HuaweiAccountManagementPage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
   private scroller: Scroller = new Scroller()
-  @StorageLink('platformRole') platformRole: string = 'MEMBER'
+  @StorageLink('platformRole') @Watch('onAccessChanged') platformRole: string = 'MEMBER'
+  @StorageLink('platformHuaweiUserId') @Watch('onAccessChanged') huaweiUserId: string = ''
+  @StorageLink('sessionRevision') @Watch('onAccessChanged') sessionRevision: number = 0
   @State inputKeyword: string = ''
   @State appliedKeyword: string = ''
   @State accounts: PlatformAdminUser[] = []
@@ -18,32 +25,61 @@ export struct HuaweiAccountManagementPage {
   @State page: number = 1
   @State loading: boolean = false
   @State loadError: boolean = false
+  @State syncing: boolean = false
   @State syncError: boolean = false
   @State expandedAccountKeys: string[] = []
   private readonly pageSize: number = 20
   private requestSequence: number = 0
-  private legacySyncAttempted: boolean = false
+  private syncSequence: number = 0
+  private pageActive: boolean = false
   private toast: PromptAction = this.getUIContext().getPromptAction()
 
   aboutToAppear(): void {
-    this.refresh(true)
+    this.pageActive = true
+    this.syncing = false
+    this.refresh()
+  }
+
+  aboutToDisappear(): void {
+    this.pageActive = false
+    this.requestSequence++
+    this.syncSequence++
+  }
+
+  private onAccessChanged(): void {
+    this.requestSequence++
+    this.syncSequence++
+    this.loading = false
+    this.syncing = false
+    this.loadError = false
+    this.syncError = false
+    this.accounts = []
+    this.total = 0
+    this.page = 1
+    this.expandedAccountKeys = []
+    if (this.pageActive) { this.refresh() }
+  }
+
+  private isActiveOwner(owner: string, revision: number): boolean {
+    return this.pageActive && this.platformRole === 'SUPER_ADMIN' &&
+      owner === this.huaweiUserId && revision === this.sessionRevision
   }
 
   build() {
     HdsNavDestination() {
       if (this.platformRole !== 'SUPER_ADMIN') {
-        EmptyState({ icon: $r('sys.symbol.person_2'), message: '仅管理员可查看华为账号绑定' })
+        EmptyState({ icon: $r('sys.symbol.person_2'), message: this.text($r('app.string.review_ui_only_administrators_can_view_huawei_account_links')) })
       } else {
         Stack({ alignContent: Alignment.TopStart }) {
           List({ scroller: this.scroller, space: Constants.GAP_MEDIUM }) {
             ListItem() {
               Search({
                 value: this.inputKeyword,
-                placeholder: '搜索华为账号、邮箱或服务'
+                placeholder: this.text($r('app.string.review_ui_search_huawei_accounts_mailboxes_or_services'))
               })
                 .width('100%')
                 .height(48)
-                .searchButton('搜索', {
+                .searchButton(this.text($r('app.string.review_ui_search')), {
                   fontSize: Constants.FONT_SIZE_SMALL,
                   fontColor: $r('app.color.primary')
                 })
@@ -64,13 +100,24 @@ export struct HuaweiAccountManagementPage {
                 })
             }
 
+            ListItem() {
+              Button(this.text(this.syncing ? $r('app.string.huawei_legacy_sync_running') :
+                $r('app.string.huawei_legacy_sync_action')), { type: ButtonType.Capsule, stateEffect: true })
+                .width('100%')
+                .height(44)
+                .enabled(!this.syncing)
+                .fontColor($r('app.color.primary'))
+                .backgroundColor($r('app.color.card'))
+                .onClick(() => { this.syncLegacyAccounts() })
+            }
+
             if (!this.loading && this.loadError) {
               ListItem() {
                 Row({ space: Constants.GAP_SMALL }) {
                   SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
                     .fontSize(Constants.SIZE_ICON_SMALL)
                     .fontColor([$r('app.color.danger')])
-                  Text('加载失败，点击重试')
+                  Text(this.text($r('app.string.review_ui_could_not_load_tap_to_retry')))
                     .fontSize(Constants.FONT_SIZE_SMALL)
                     .fontColor($r('app.color.text_secondary'))
                 }
@@ -83,13 +130,13 @@ export struct HuaweiAccountManagementPage {
               }
             }
 
-            if (!this.loading && this.syncError) {
+            if (!this.syncing && this.syncError) {
               ListItem() {
                 Row({ space: Constants.GAP_SMALL }) {
                   SymbolGlyph($r('sys.symbol.arrow_clockwise'))
                     .fontSize(Constants.SIZE_ICON_SMALL)
                     .fontColor([$r('app.color.primary')])
-                  Text('旧账号同步未完成，点击重试')
+                  Text(this.text($r('app.string.review_ui_legacy_account_sync_incomplete_tap_to_retry')))
                     .fontSize(Constants.FONT_SIZE_SMALL)
                     .fontColor($r('app.color.text_secondary'))
                 }
@@ -98,17 +145,14 @@ export struct HuaweiAccountManagementPage {
                 .padding({ left: 16, right: 16 })
                 .backgroundColor($r('app.color.card'))
                 .borderRadius(Constants.RADIUS_CARD)
-                .onClick(() => {
-                  this.legacySyncAttempted = false
-                  this.refresh(true)
-                })
+                .onClick(() => { this.syncLegacyAccounts() })
               }
             }
 
             if (!this.loading || this.accounts.length > 0) {
               ListItem() {
                 Column({ space: Constants.GAP_SMALL }) {
-                  Text('共 ' + this.total.toString() + ' 个华为账号')
+                  Text(this.text($r('app.string.review_ui_total')) + this.total.toString() + this.text($r('app.string.review_ui_huawei_accounts')))
                     .fontSize(Constants.FONT_SIZE_SMALL)
                     .fontColor($r('app.color.text_secondary'))
                     .width('100%')
@@ -125,8 +169,8 @@ export struct HuaweiAccountManagementPage {
               ListItem() {
                 EmptyState({
                   icon: $r('sys.symbol.person_2'),
-                  message: this.appliedKeyword === '' ? '暂无华为账号记录' :
-                    '没有匹配的华为账号或邮箱',
+                  message: this.appliedKeyword === '' ? this.text($r('app.string.review_ui_no_huawei_account_records')) :
+                    this.text($r('app.string.review_ui_no_matching_huawei_accounts_or_mailboxes')),
                   iconSize: 40
                 })
                   .height(220)
@@ -141,7 +185,7 @@ export struct HuaweiAccountManagementPage {
 
             if (this.accounts.length < this.total) {
               ListItem() {
-                Button(this.loading ? '正在加载' : '加载更多', { type: ButtonType.Capsule, stateEffect: true })
+                Button(this.loading ? this.text($r('app.string.review_ui_loading')) : this.text($r('app.string.review_ui_load_more')), { type: ButtonType.Capsule, stateEffect: true })
                   .width('100%')
                   .height(44)
                   .enabled(!this.loading)
@@ -184,15 +228,15 @@ export struct HuaweiAccountManagementPage {
       }
     }
     .titleBar({
-      content: { title: { mainTitle: '华为账号绑定' } },
+      content: { title: { mainTitle: this.text($r('app.string.review_ui_huawei_account_links')) } },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: true,
       style: {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -251,8 +295,8 @@ export struct HuaweiAccountManagementPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(item.platformUserId < 0 ?
-            $r('app.string.huawei_legacy_binding_time', DateTimeUtils.formatUtcDateTime(item.createTime, '未知')) :
-            $r('app.string.huawei_platform_first_login', DateTimeUtils.formatUtcDateTime(item.createTime, '未知')))
+            $r('app.string.huawei_legacy_binding_time', DateTimeUtils.formatUtcDateTime(item.createTime, this.text($r('app.string.review_ui_unknown')))) :
+            $r('app.string.huawei_platform_first_login', DateTimeUtils.formatUtcDateTime(item.createTime, this.text($r('app.string.review_ui_unknown')))))
             .fontSize(Constants.FONT_SIZE_CAPTION)
             .fontColor($r('app.color.text_tertiary'))
             .maxLines(1)
@@ -262,7 +306,7 @@ export struct HuaweiAccountManagementPage {
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 6 }) {
-          Text(item.bindingCount.toString() + ' 个邮箱')
+          Text(item.bindingCount.toString() + this.text($r('app.string.review_ui_mailboxes')))
             .fontSize(Constants.FONT_SIZE_CAPTION)
             .fontColor($r('app.color.primary'))
             .padding({ left: 9, right: 9, top: 3, bottom: 3 })
@@ -283,7 +327,7 @@ export struct HuaweiAccountManagementPage {
       if (this.isAccountExpanded(item)) {
         Divider().color($r('app.color.divider')).margin({ left: 16, right: 16 })
         if (item.bindings.length === 0) {
-          Text('该华为账号暂未绑定邮箱服务')
+          Text(this.text($r('app.string.review_ui_this_huawei_account_has_no_linked_mailbox')))
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
@@ -322,7 +366,7 @@ export struct HuaweiAccountManagementPage {
       .height(36)
 
       Column({ space: 3 }) {
-        Text('主邮箱：' + item.localEmail)
+        Text(this.text($r('app.string.review_ui_primary_mailbox')) + item.localEmail)
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
@@ -333,7 +377,7 @@ export struct HuaweiAccountManagementPage {
           .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text($r('app.string.huawei_binding_verified_time', DateTimeUtils.formatUtcDateTime(item.verifiedTime, '未知')))
+        Text($r('app.string.huawei_binding_verified_time', DateTimeUtils.formatUtcDateTime(item.verifiedTime, this.text($r('app.string.review_ui_unknown')))))
           .fontSize(Constants.FONT_SIZE_CAPTION)
           .fontColor($r('app.color.text_tertiary'))
       }
@@ -350,31 +394,19 @@ export struct HuaweiAccountManagementPage {
     .padding({ left: 16, right: 16, top: 10, bottom: 10 })
   }
 
-  private async refresh(syncLegacy: boolean = false): Promise<void> {
-    if (this.platformRole !== 'SUPER_ADMIN') {
+  private async refresh(): Promise<void> {
+    if (!this.pageActive || this.platformRole !== 'SUPER_ADMIN') {
       return
     }
     const requestId: number = ++this.requestSequence
+    const owner: string = this.huaweiUserId
+    const revision: number = this.sessionRevision
     this.loading = true
     this.loadError = false
     try {
-      if (syncLegacy && !this.legacySyncAttempted) {
-        this.legacySyncAttempted = true
-        try {
-          await InstanceService.importAnchorHuaweiAccounts()
-          if (requestId === this.requestSequence) {
-            this.syncError = false
-          }
-        } catch (syncError) {
-          if (requestId === this.requestSequence) {
-            this.syncError = true
-            this.showToast('旧账号同步失败，可点击重试')
-          }
-        }
-      }
       const result: PlatformAdminBindingPage =
         await InstanceService.loadAdminBindings(this.appliedKeyword, 1, this.pageSize)
-      if (requestId !== this.requestSequence) {
+      if (requestId !== this.requestSequence || !this.isActiveOwner(owner, revision)) {
         return
       }
       this.page = 1
@@ -382,42 +414,69 @@ export struct HuaweiAccountManagementPage {
       this.total = result.total
       this.expandedAccountKeys = this.retainExistingExpandedKeys(result.list)
     } catch (err) {
-      if (requestId === this.requestSequence) {
+      if (requestId === this.requestSequence && this.isActiveOwner(owner, revision)) {
         this.loadError = true
-        this.showToast('加载华为账号绑定信息失败')
+        this.showToast(this.text($r('app.string.review_ui_could_not_load_huawei_account_links')))
       }
     } finally {
-      if (requestId === this.requestSequence) {
+      if (requestId === this.requestSequence && this.isActiveOwner(owner, revision)) {
         this.loading = false
       }
     }
   }
 
+  private async syncLegacyAccounts(): Promise<void> {
+    if (!this.pageActive || this.platformRole !== 'SUPER_ADMIN' || this.syncing) { return }
+    const requestId: number = ++this.syncSequence
+    const owner: string = this.huaweiUserId
+    const revision: number = this.sessionRevision
+    this.syncing = true
+    this.syncError = false
+    try {
+      await InstanceService.importAnchorHuaweiAccounts()
+      if (requestId !== this.syncSequence || !this.isActiveOwner(owner, revision)) { return }
+      this.showToast(this.text($r('app.string.huawei_legacy_sync_complete')))
+      this.refresh()
+    } catch (err) {
+      if (requestId === this.syncSequence && this.isActiveOwner(owner, revision)) {
+        this.syncError = true
+        this.showToast(this.text($r('app.string.review_ui_legacy_account_sync_failed_tap_to_retry')))
+      }
+    } finally {
+      if (requestId === this.syncSequence && this.isActiveOwner(owner, revision)) {
+        this.syncing = false
+      }
+    }
+  }
+
   private async loadMore(): Promise<void> {
-    if (this.loading || this.accounts.length >= this.total) {
+    if (!this.pageActive || this.platformRole !== 'SUPER_ADMIN' || this.loading || this.accounts.length >= this.total) {
       return
     }
     const requestId: number = ++this.requestSequence
     const requestedKeyword: string = this.appliedKeyword
+    const owner: string = this.huaweiUserId
+    const revision: number = this.sessionRevision
     this.loading = true
     this.loadError = false
     try {
       const nextPage: number = this.page + 1
       const result: PlatformAdminBindingPage =
         await InstanceService.loadAdminBindings(requestedKeyword, nextPage, this.pageSize)
-      if (requestId !== this.requestSequence || requestedKeyword !== this.appliedKeyword) {
+      if (requestId !== this.requestSequence || requestedKeyword !== this.appliedKeyword ||
+        !this.isActiveOwner(owner, revision)) {
         return
       }
       this.accounts = this.mergeAccounts(this.accounts, result.list)
       this.page = nextPage
       this.total = result.total
     } catch (err) {
-      if (requestId === this.requestSequence) {
+      if (requestId === this.requestSequence && this.isActiveOwner(owner, revision)) {
         this.loadError = true
-        this.showToast('加载更多绑定信息失败')
+        this.showToast(this.text($r('app.string.review_ui_could_not_load_more_links')))
       }
     } finally {
-      if (requestId === this.requestSequence) {
+      if (requestId === this.requestSequence && this.isActiveOwner(owner, revision)) {
         this.loading = false
       }
     }
@@ -506,14 +565,14 @@ export struct HuaweiAccountManagementPage {
     if (item.bindings.length > 0 && item.bindings[0].localEmail !== '') {
       return item.bindings[0].localEmail
     }
-    return '未命名账号'
+    return this.text($r('app.string.review_ui_unnamed_account'))
   }
 
   private getHuaweiAccountDescription(item: PlatformAdminUser): string {
     if (item.bindings.length > 0 && item.bindings[0].localEmail !== '') {
-      return '主邮箱：' + item.bindings[0].localEmail
+      return this.text($r('app.string.review_ui_primary_mailbox')) + item.bindings[0].localEmail
     }
-    return '暂未绑定主邮箱'
+    return this.text($r('app.string.review_ui_no_linked_primary_mailbox'))
   }
 
   private getAvatarText(item: PlatformAdminUser): string {
@@ -524,12 +583,12 @@ export struct HuaweiAccountManagementPage {
 
   private getInstanceRoleLabel(role: string): string {
     if (role === 'INSTANCE_OWNER') {
-      return '所有者'
+      return this.text($r('app.string.review_ui_owner'))
     }
     if (role === 'INSTANCE_ADMIN') {
-      return '管理员'
+      return this.text($r('app.string.review_ui_administrator'))
     }
-    return '成员'
+    return this.text($r('app.string.review_ui_member'))
   }
 
   private showToast(message: string): void {

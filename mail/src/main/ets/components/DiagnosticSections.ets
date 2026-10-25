@@ -1,5 +1,5 @@
 ﻿import Constants from '../common/Constants'
-import { DiagnosticEntry } from '../common/DiagnosticStore'
+import { DiagnosticEntry, DiagnosticRetryOutcome } from '../common/DiagnosticStore'
 import { DateTimeUtils } from '../common/DateTimeUtils'
 import { DiagnosticEnvironmentSnapshot } from '../common/DiagnosticEnvironment'
 
@@ -132,6 +132,13 @@ export struct DiagnosticEnvironmentSection {
 export struct DiagnosticErrorItem {
   @Prop entry: DiagnosticEntry = new DiagnosticEntry()
 
+  private retryLabel(): Resource {
+    if (this.entry.retryOutcome === DiagnosticRetryOutcome.RECOVERED) { return $r('app.string.diagnostics_retry_recovered') }
+    if (this.entry.retryOutcome === DiagnosticRetryOutcome.FAILED) { return $r('app.string.diagnostics_retry_failed') }
+    if (this.entry.retryOutcome === DiagnosticRetryOutcome.CANCELLED) { return $r('app.string.diagnostics_retry_cancelled') }
+    return $r('app.string.diagnostics_retry_pending')
+  }
+
   build() {
     Column({ space: 4 }) {
       Text(this.entry.code)
@@ -151,6 +158,20 @@ export struct DiagnosticErrorItem {
       }
       if (this.entry.nativeCode !== 0) {
         DiagnosticFieldRow({ label: $r('app.string.diagnostics_sdk'), value: this.entry.nativeCode.toString() })
+      }
+      if (this.entry.elapsedMs >= 0) {
+        DiagnosticFieldRow({ label: $r('app.string.diagnostics_elapsed'), value: this.entry.elapsedMs.toString() + ' ms' })
+      }
+      if (this.entry.attempt > 0) {
+        DiagnosticFieldRow({ label: $r('app.string.diagnostics_attempt'), value: this.entry.attempt.toString() })
+      }
+      if (this.entry.retryOutcome !== DiagnosticRetryOutcome.NONE) {
+        Text(this.retryLabel())
+          .fontSize(Constants.FONT_SIZE_COMMON)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+          .textAlign(TextAlign.Start)
       }
       if (this.entry.detail !== '') {
         DiagnosticFieldRow({ label: $r('app.string.diagnostics_detail'), value: this.entry.detail, stacked: true })

@@ -628,7 +628,7 @@ export struct AuthPage {
     }
     try {
       const startedAt: number = Date.now()
-      const identity: LoginIdentityResult = await LoginInstanceService.loginHuawei(authorizationCode)
+      const identity: LoginIdentityResult = await LoginInstanceService.loginHuawei(authorizationCode, target)
       if (!this.isAuthenticationCurrent(operation)) {
         return
       }
@@ -1119,9 +1119,11 @@ export struct AuthPage {
     this.showToast(this.resourceText(fallback) + ' [' + this.lastLoginDiagnostic + ']')
   }
 
-  private async openDiagnostics(): Promise<void> {
+  private openDiagnostics(): void {
     try {
-      await this.getUIContext().getRouter().pushUrl({ url: 'pages/DiagnosticsPage' })
+      const stack: NavPathStack | undefined = AppStorage.get<NavPathStack>('appPathStack')
+      if (stack === undefined) { throw new Error('Navigation unavailable') }
+      stack.pushPathByName('DiagnosticsPage', undefined)
     } catch (err) {
       const code: string = DiagnosticStore.error(DiagnosticStage.DIAGNOSTICS, err)
       this.showToast(this.resourceText($r('app.string.diagnostics_open_failed')) + ' [' + code + ']')

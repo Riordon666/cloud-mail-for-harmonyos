@@ -72,6 +72,12 @@ export struct SettingsPage {
   @State pushSubmitting: boolean = false
   @StorageLink('pushShowPreview') @Watch('onPushPreviewChanged') pushShowPreview: boolean = true
   @StorageLink('pushIsPolling') pushIsPolling: boolean = false
+  @StorageLink('pushCloudMode') pushCloudMode: string = ''
+  @StorageLink('pushLastSuccessAt') pushLastSuccessAt: number = 0
+  @StorageLink('pushNextRetryAt') pushNextRetryAt: number = 0
+  @StorageLink('pushCheckedAt') pushCheckedAt: number = 0
+  @StorageLink('pushFailures') pushFailures: number = 0
+  @StorageLink('pushPendingDeliveries') pushPendingDeliveries: number = 0
   @State previewSwitchOn: boolean = true
   @State previewSubmitting: boolean = false
   @State newPassword: string = ''
@@ -99,6 +105,16 @@ export struct SettingsPage {
   private readonly repositoryUrl: string = 'https://github.com/Riordon666/cloud-mail-for-harmonyos'
   private readonly telegramGroupUrl: string = 'https://t.me/CloudMailforHarmonyOSGroup'
   private readonly changeLogs: ChangeLogItem[] = [
+    new ChangeLogItem('1.3.0', '2026.10.25', [
+      '适配鸿蒙7.0（API26），完善沉浸光感、大屏分栏和无障碍操作。',
+      '新增邮件远程图片加载控制，支持按发件人设置信任。',
+      '附件下载新增进度显示和取消操作。',
+      '支持多个已授权邮箱同时接收通知，独立设置预览并查看通知状态。',
+      '修复了邮件刷新遗漏、星标列表更新不及时的问题。',
+      '修复了部分草稿恢复、附件处理及图文邮件转发异常的问题。',
+      '修复了角色权限页加载、统计日期范围及华为账号绑定列表加载的问题。',
+      '问题诊断新增请求耗时和重试结果，方便排查异常。'
+    ]),
     new ChangeLogItem('1.2.3', '2026.10.04', [
       '新增新邮件通知，支持通知预览和多实例接入',
       '新增问题诊断，支持查看错误码和复制诊断信息',
@@ -417,13 +433,33 @@ export struct SettingsPage {
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.text_tertiary'))
         .width('100%')
+      if (this.pushEnabled && this.pushCheckedAt > 0) {
+        Column({ space: 4 }) {
+          Text($r('app.string.push_cloud_checked', this.pushTime(this.pushCheckedAt)))
+            .fontSize(Constants.FONT_SIZE_SMALL).fontColor($r('app.color.text_secondary'))
+          if (this.pushIsPolling) {
+            Text(this.pushLastSuccessAt > 0 ?
+              $r('app.string.push_cloud_success', this.pushTime(this.pushLastSuccessAt)) :
+              $r('app.string.push_cloud_waiting'))
+              .fontSize(Constants.FONT_SIZE_SMALL).fontColor($r('app.color.text_secondary'))
+            if (this.pushFailures > 0 && this.pushNextRetryAt > 0) {
+              Text($r('app.string.push_cloud_retry_at', this.pushTime(this.pushNextRetryAt)))
+                .fontSize(Constants.FONT_SIZE_SMALL).fontColor($r('app.color.text_secondary'))
+            }
+          }
+          if (this.pushPendingDeliveries > 0) {
+            Text($r('app.string.push_cloud_pending', this.pushPendingDeliveries))
+              .fontSize(Constants.FONT_SIZE_SMALL).fontColor($r('app.color.text_secondary'))
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }
       Row({ space: Constants.GAP_MEDIUM }) {
         Button($r('app.string.push_system_settings'))
           .onClick(() => { this.openNotificationSettings() })
         if (this.pushEnabled || this.pushStatus === 'pending_off') {
           Button($r('app.string.push_retry'))
-            .enabled(!this.pushSubmitting)
-            .onClick(() => { PushService.refresh() })
+            .enabled(!this.pushSubmitting && this.pushStatus !== 'syncing')
+            .onClick(() => { PushService.refresh(true) })
         }
       }.width('100%').justifyContent(FlexAlign.End)
     }
@@ -436,13 +472,21 @@ export struct SettingsPage {
 
   private pushStatusResource(): Resource {
     if (this.pushStatus === 'on') {
+      if (this.pushCloudMode === 'webhook') { return $r('app.string.push_status_webhook') }
       return this.pushIsPolling ? $r('app.string.push_status_polling') : $r('app.string.push_status_on')
     }
     if (this.pushStatus === 'syncing') { return $r('app.string.push_status_syncing') }
     if (this.pushStatus === 'error') { return $r('app.string.push_status_error') }
     if (this.pushStatus === 'login') { return $r('app.string.push_status_login') }
     if (this.pushStatus === 'pending_off') { return $r('app.string.push_status_pending_off') }
+    if (this.pushStatus === 'auth_required') { return $r('app.string.push_status_auth_required') }
+    if (this.pushStatus === 'expired') { return $r('app.string.push_status_expired') }
+    if (this.pushStatus === 'retrying') { return $r('app.string.push_status_retrying') }
     return $r('app.string.push_status_off')
+  }
+
+  private pushTime(value: number): string {
+    return DateTimeUtils.formatDiagnosticTime(new Date(value).toISOString())
   }
 
   private async changePushEnabled(enabled: boolean): Promise<void> {
@@ -753,8 +797,8 @@ export struct SettingsPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -949,8 +993,8 @@ export struct SettingsPage {
           scrollEffectOpts: {
             enableScrollEffect: true,
             scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-            blurEffectiveStartOffset: LengthMetrics.vp(0),
-            blurEffectiveEndOffset: LengthMetrics.vp(20)
+            blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+            blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
           },
           systemMaterialEffect: {
             materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -1236,8 +1280,8 @@ export struct SettingsPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -1371,8 +1415,8 @@ export struct SettingsPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -1565,9 +1609,11 @@ export struct SettingsPage {
     this.showToast(this.diagnosticText(fallback) + ' [' + code + ']')
   }
 
-  private async openDiagnostics(): Promise<void> {
+  private openDiagnostics(): void {
     try {
-      await this.getUIContext().getRouter().pushUrl({ url: 'pages/DiagnosticsPage' })
+      const stack: NavPathStack | undefined = AppStorage.get<NavPathStack>('appPathStack')
+      if (stack === undefined) { throw new Error('Navigation unavailable') }
+      stack.pushPathByName('DiagnosticsPage', undefined)
     } catch (err) {
       this.showDiagnosticError(err, DiagnosticStage.DIAGNOSTICS, $r('app.string.diagnostics_open_failed'))
     }
@@ -1580,7 +1626,7 @@ export struct SettingsPage {
       return info.versionName
     } catch (err) {
       console.error('get app version failed')
-      return '1.2.3'
+      return '1.3.0'
     }
   }
 
@@ -1591,7 +1637,7 @@ export struct SettingsPage {
       return info.versionCode
     } catch (err) {
       console.error('get app version code failed')
-      return 1020003
+      return 1030000
     }
   }
 

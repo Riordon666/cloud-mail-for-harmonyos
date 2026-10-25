@@ -50,7 +50,7 @@ function capabilityHarness() {
   const requests = []; const responses = [];
   const { NativeCapabilities } = moduleFrom('NativeCapabilities', {
     './SessionService': { SessionService: { getActiveInstanceId: () => state.instance, getApiBaseUrl: () => state.api } },
-    './HttpClient': { HttpClient: { get: async url => {
+    './HttpClient': { HttpClient: { getOptional: async url => {
       requests.push(url); const value = responses.shift(); if (value instanceof Error) throw value; return await value;
     } } }
   }, { AppStorage: { get: key => key === 'authEmail' ? state.owner : state.revision } });
@@ -83,4 +83,13 @@ test('explicit capability retry bypasses a cached unsupported result after a ser
   h.responses.push({ data: { summaryDetail: true, purposeAddresses: true } });
   assert.equal((await h.NativeCapabilities.current(true)).purposeAddresses, true);
   assert.equal(h.requests.length, 2);
+});
+
+test('missing optional endpoint caches unsupported features without enabling them', async () => {
+  const h = capabilityHarness(); h.responses.push({ code: 404, data: null });
+  const missing = await h.NativeCapabilities.current();
+  assert.equal(missing.summaryDetail, false); assert.equal(missing.purposeAddresses, false);
+  assert.equal((await h.NativeCapabilities.current()).summaryDetail, false);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0], '/native/capabilities');
 });

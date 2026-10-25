@@ -7,6 +7,9 @@ const ts = require(process.env.TYPESCRIPT_PATH ||
 
 const source = fs.readFileSync(path.join(__dirname,
   '../mail/src/main/ets/pages/InstanceManagementPage.ets'), 'utf8')
+const strings = new Map(JSON.parse(fs.readFileSync(path.join(__dirname,
+  '../mail/src/main/resources/base/element/string.json'), 'utf8')).string.map(item =>
+  ['app.string.' + item.name, item.value]))
 
 function method(name) {
   const match = new RegExp('  private (?:async )?' + name + '\\(').exec(source)
@@ -25,7 +28,7 @@ function method(name) {
 function harness() {
   const state = { tokens: new Map([['external', 'external-token']]),
     switches: [], directory: [], reauthorizations: 0, local: [], toasts: [] }
-  const names = ['hasMailboxSession', 'isCurrentInstance', 'isUnavailable', 'getInstanceStatus',
+  const names = ['text', 'hasMailboxSession', 'isCurrentInstance', 'isUnavailable', 'getInstanceStatus',
     'findPlatformInstance', 'getInstanceRoleLabel', 'switchTo', 'openBindSheet', 'loadLocalInstances',
     'refreshInstances', 'reauthorizePlatform']
   const compiled = ts.transpileModule('class Subject {\n' + names.map(method).join('\n') +
@@ -43,7 +46,7 @@ function harness() {
       loadPlatformInstances: async () => state.directory
     },
     PlatformReauthorization: { reauthorize: async () => { state.reauthorizations++ } },
-    $r: name => name
+    $r: name => name.startsWith('app.string.review_') ? { id: name } : name
   }
   const module = { exports: {} }
   new Function('module', ...Object.keys(globals), compiled)(module, ...Object.values(globals))
@@ -51,7 +54,9 @@ function harness() {
   Object.assign(page, { activeInstanceId: 'external', platformDirectoryLoaded: false,
     platformInstances: [], pageActive: true, refreshSequence: 0, loading: false, reauthorizing: false,
     showBindSheet: false, showToast: message => state.toasts.push(message),
-    getUIContext: () => ({ getHostContext: () => ({}) }) })
+    getUIContext: () => ({ getHostContext: () => ({ resourceManager: {
+      getStringSync: id => { assert.ok(strings.has(id), id); return strings.get(id) }
+    } }) }) })
   return { state, page }
 }
 

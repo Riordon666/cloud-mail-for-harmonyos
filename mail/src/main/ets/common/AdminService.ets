@@ -275,6 +275,9 @@ export class AdminService {
       return []
     }
     const source: RemotePermission[] = response.data as RemotePermission[]
+    if (!Array.isArray(source)) {
+      throw new Error('Invalid permission tree')
+    }
     const result: AdminPermission[] = []
     for (let index = 0; index < source.length; index++) {
       AdminService.collectPermissions(source[index], result)
@@ -316,12 +319,19 @@ export class AdminService {
     return date.toISOString()
   }
 
-  static async getRegistrationCodes(): Promise<RegistrationCode[]> {
-    const response: ApiResponse = await AdminApi.registrationCodes(1, 50)
+  static async getRegistrationCodes(codePrefix: string = ''): Promise<RegistrationCode[]> {
+    const scope: RequestScope = AdminRequestScope.capture()
+    // The existing Cloud Mail endpoint returns an array and supports only a code-prefix filter.
+    // num/size are ignored by that server; display pagination belongs to the client.
+    const response: ApiResponse = await AdminApi.registrationCodes(codePrefix)
+    AdminRequestScope.ensureCurrent(scope)
     if (response.data === null) {
       return []
     }
     const source: RemoteRegistrationCode[] = response.data as RemoteRegistrationCode[]
+    if (!Array.isArray(source)) {
+      throw new Error('Invalid registration code page')
+    }
     const result: RegistrationCode[] = []
     for (let index = 0; index < source.length; index++) {
       const code: RemoteRegistrationCode = source[index]
@@ -330,12 +340,22 @@ export class AdminService {
     return result
   }
 
-  static async getAnalytics(): Promise<AdminAnalytics> {
-    const response: ApiResponse = await AdminApi.analytics('Asia/Shanghai')
+  static async getAnalytics(timeZone: string = 'Asia/Shanghai'): Promise<AdminAnalytics> {
+    const scope: RequestScope = AdminRequestScope.capture()
+    const response: ApiResponse = await AdminApi.analytics(timeZone)
+    AdminRequestScope.ensureCurrent(scope)
     if (response.data === null) {
-      return new AdminAnalytics(new AdminStats(0, 0, 0, '服务端未提供'), [])
+      throw new Error('Analytics data unavailable')
     }
     const payload: RemoteAnalyticsPayload = response.data as RemoteAnalyticsPayload
+    if (payload.numberCount === undefined || payload.emailDayCount === undefined ||
+      !Number.isFinite(payload.numberCount.normalUserTotal) ||
+      !Number.isFinite(payload.numberCount.normalReceiveTotal) ||
+      !Number.isFinite(payload.numberCount.normalSendTotal) || !Number.isFinite(payload.daySendTotal) ||
+      !Array.isArray(payload.userDayCount) || !Array.isArray(payload.emailDayCount.receiveDayCount) ||
+      !Array.isArray(payload.emailDayCount.sendDayCount)) {
+      throw new Error('Invalid analytics data')
+    }
     const totalEmails: number = payload.numberCount.normalReceiveTotal + payload.numberCount.normalSendTotal
     const stats: AdminStats = new AdminStats(payload.numberCount.normalUserTotal, totalEmails, payload.daySendTotal, '服务端未提供')
     const trend: TrendItem[] = []
@@ -356,7 +376,10 @@ export class AdminService {
       }
       trend.push(new TrendItem(users.date, users.total, emails))
     }
-    return new AdminAnalytics(stats, trend)
+    // The server returns complete local-calendar days ending yesterday, usually
+    // fifteen of them. Keep the latest seven actual rows, without filling gaps.
+    trend.sort((left: TrendItem, right: TrendItem): number => left.date.localeCompare(right.date))
+    return new AdminAnalytics(stats, trend.slice(-7))
   }
 
   static async createUser(email: string, password: string, roleId: string): Promise<AdminResult> {
@@ -533,6 +556,14 @@ export class AdminService {
   private static collectPermissions(source: RemotePermission, result: AdminPermission[]): void {
     if (source.type === 2) {
       result.push(new AdminPermission(source.permId.toString(), source.name))
+    }
+    // Cloud Mail adds children only to parent rows. A JSON type assertion does
+    // not apply RemotePermission's field initializers to leaf rows.
+    if (source.children === undefined || source.children === null) {
+      return
+    }
+    if (!Array.isArray(source.children)) {
+      throw new Error('Invalid permission tree children')
     }
     for (let index = 0; index < source.children.length; index++) {
       AdminService.collectPermissions(source.children[index], result)

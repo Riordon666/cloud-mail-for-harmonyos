@@ -1,6 +1,6 @@
 ﻿import { ApiException, ApiResponse } from './HttpClient'
 import { EmailApi } from '../api/EmailApi'
-import { MailAttachment, MailItem } from './MailModels'
+import { MailAttachment, MailChange, MailItem } from './MailModels'
 import { DateTimeUtils } from './DateTimeUtils'
 import { MailStatsStore } from './MailStatsStore'
 import { SessionService } from './SessionService'
@@ -94,6 +94,7 @@ class SendMailRequest {
 }
 
 export class MailService {
+  private static changes: MailChange[] = []
   static initialize(): void {
     AppStorage.setOrCreate('mailRevision', 0)
     MailStatsStore.initialize()
@@ -153,7 +154,7 @@ export class MailService {
       cached.unread = false
       MailDetailCache.put(cached)
     }
-    MailService.notifyChange()
+    MailService.notifyChange('read', emailId)
   }
 
   static async markOpenedRead(item: MailItem): Promise<MailItem> {
@@ -212,14 +213,14 @@ export class MailService {
     MailStatsStore.adjustStar(starred ? 1 : -1)
     MailDetailCache.selectScope(NativeCapabilities.sessionKey())
     MailDetailCache.remove(emailId)
-    MailService.notifyChange()
+    MailService.notifyChange('star', emailId, starred)
   }
 
   static async delete(emailId: number): Promise<void> {
     await EmailApi.delete(emailId.toString())
     MailDetailCache.selectScope(NativeCapabilities.sessionKey())
     MailDetailCache.remove(emailId)
-    MailService.notifyChange()
+    MailService.notifyChange('delete', emailId)
   }
 
   static async send(toEmail: string, ccEmail: string, bccEmail: string, subject: string, content: string,
@@ -240,7 +241,7 @@ export class MailService {
       sendType, emailId, attachments)
     await EmailApi.send(JSON.stringify(request))
     MailStatsStore.incrementSent()
-    MailService.notifyChange()
+    MailService.notifyChange('send')
   }
 
   private static getCurrentAccountId(): number {
@@ -248,9 +249,21 @@ export class MailService {
     return accountId === undefined ? 0 : accountId
   }
 
-  private static notifyChange(): void {
+  static changesSince(revision: number): MailChange[] {
+    return MailService.changes.filter((change: MailChange) => change.revision > revision)
+  }
+
+  private static notifyChange(kind: string, emailId: number = 0, value: boolean = false): void {
     const revision: number | undefined = AppStorage.get('mailRevision') as number | undefined
-    AppStorage.set('mailRevision', revision === undefined ? 1 : revision + 1)
+    const change: MailChange = new MailChange()
+    change.revision = revision === undefined ? 1 : revision + 1
+    change.scope = NativeCapabilities.sessionKey()
+    change.kind = kind
+    change.emailId = emailId
+    change.value = value
+    MailService.changes.push(change)
+    if (MailService.changes.length > 256) { MailService.changes.shift() }
+    AppStorage.set('mailRevision', change.revision)
   }
 
   private static ensureOrigin(origin: MailOrigin): void {
@@ -303,6 +316,8 @@ export class MailService {
     item.id = remote.emailId
     item.accountId = typeof remote.accountId === 'number' ? remote.accountId : 0
     item.type = remote.type
+    item.senderName = senderName === '' ? sendEmail : senderName
+    item.senderEmail = sendEmail
     item.subject = subject
     item.body = text === '' ? (content === '' ? MailService.toSafeString(remote.listText) : content) : text
     const code: string = MailService.toSafeString(remote.code).trim()

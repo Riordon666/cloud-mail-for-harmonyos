@@ -408,7 +408,7 @@ test('a new unbound Huawei identity establishes platform identity without creati
   assert.equal(result.anchorStatus, 'UNBOUND')
   assert.equal(result.anchorBindToken, 'short-lived-anchor-proof')
   assert.deepEqual(h.calls, [{ method: 'POST', base: controlBase,
-    route: '/api/platform/auth/huawei-anchor', body: { authorizationCode: 'one-time-huawei-code' }, token: '' }])
+    route: '/api/platform/auth/huawei-anchor', body: { authorizationCode: 'one-time-huawei-code', targetInstanceId: 'anchor' }, token: '' }])
   assert.equal(h.platform.getToken(), 'platform-token-a')
   assert.equal(h.clearCount, 1)
   assert.deepEqual(h.saved, [])
@@ -445,6 +445,37 @@ test('bound Huawei bootstrap with mismatched anchor email cannot replace any cur
   assert.equal(h.platform.getToken(), 'platform-token-a')
   assert.deepEqual(h.saved, [])
   assert.deepEqual(h.switched, [])
+})
+
+test('an external login target can establish verified Huawei identity without an available anchor', async () => {
+  const h = runtime({ platform: false, request: call => {
+    if (call.route === '/api/platform/auth/huawei-anchor') return { data: bootstrap({
+      anchor: { status: 'BOUND', token: 'unverified-anchor-token', email: 'owner@anchor.example' }
+    }) }
+    throw new ApiException(503, 'Anchor unavailable')
+  } })
+  const result = await h.service.loginHuawei('one-time-code', instance())
+  assert.equal(h.platform.getToken(), 'platform-token-a')
+  assert.equal(h.platform.getHuaweiUserId(), 'huawei-a')
+  assert.equal(h.calls.length, 1)
+  assert.deepEqual(h.saved, [])
+  assert.deepEqual(h.switched, [])
+  // Later selecting the anchor must still verify it, not reuse an unchecked bootstrap token.
+  await assert.rejects(h.service.activateAnchor(result, h.service.defaultInstance()), apiError(503))
+  assert.equal(h.calls.at(-1).base, anchorBase)
+  assert.equal(h.calls.at(-1).route, '/my/loginUserInfo')
+  assert.deepEqual(h.saved, [])
+})
+
+test('external-target login still verifies the target mailbox and its central binding before activation', async () => {
+  const h = boundRuntime({ platform: false })
+  const result = await h.service.loginHuawei('one-time-code', instance())
+  await h.service.bind(instance(), result, 'member@other.example', 'fixture-password')
+  assert.equal(h.calls.some(call => call.base === anchorBase), false)
+  assert.equal(h.saved.length, 1)
+  assert.equal(h.saved[0].local.instanceId, 'other')
+  assert.deepEqual(h.verified, [{ token: 'platform-token-a', instanceId: 'other', mailboxToken: 'external-mailbox-token' }])
+  assert.deepEqual(h.switched, ['other'])
 })
 
 test('cancel during bound anchor profile verification leaves the current mailbox and platform session intact', async () => {

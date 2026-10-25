@@ -9,8 +9,8 @@ function harness(name = 'SecureTokenStore') {
   const state = { updateError: 0, addError: 0, removeError: 0, queryError: 0, ignoreWrite: false, ignoreRemove: false, adds: 0 }
   const err = code => Object.assign(new Error('Asset failure'), { code })
   const decode = bytes => new TextDecoder().decode(bytes)
-  const asset = { Tag: { ALIAS: 1, SECRET: 2, RETURN_TYPE: 3, ACCESSIBILITY: 4 }, ReturnType: { ALL: 1 },
-    Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, ErrorCode: { NOT_FOUND: 24000002 },
+  const asset = { Tag: { ALIAS: 1, SECRET: 2, RETURN_TYPE: 3, ACCESSIBILITY: 4, SYNC_TYPE: 5 }, ReturnType: { ALL: 1 },
+    Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, SyncType: { NEVER: 0 }, ErrorCode: { NOT_FOUND: 24000002 },
     updateSync(query, update) {
       if (state.updateError) throw err(state.updateError)
       const alias = decode(query.get(1))

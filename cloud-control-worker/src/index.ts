@@ -1,7 +1,7 @@
 import { acceptPushEvent, drainPushOutbox, enqueueMailPushEvent, maintainPushOutbox, registerPushDevice,
-  unregisterPushDevice, type PushSecrets } from './push.ts'
+  unregisterPushDevice, getPushStatus, type PushSecrets } from './push.ts'
 import { boundedJson, PushError } from './push-common.ts'
-import { pollMailboxes, pollMailboxWakes } from './push-poll.ts'
+import { createPollBudget, pollMailboxes, pollMailboxWakes } from './push-poll.ts'
 import { webhookGuide } from './webhook-guide.ts'
 import { acceptWebhook, getWebhookConfiguration, rotateWebhookConfiguration,
   disableWebhookConfiguration } from './push-webhook.ts'
@@ -815,6 +815,11 @@ async function handleHuaweiAnchorLogin(request: Request, env: Env): Promise<Resp
   if (authorizationCode === '' || authorizationCode.length > 8192) {
     throw new HttpError(400, 400, '未获取到有效的华为账号授权码')
   }
+  const targetInstanceId = body.targetInstanceId === undefined ? ANCHOR_INSTANCE_ID : textValue(body.targetInstanceId)
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetInstanceId)) {
+    throw new HttpError(400, 400, '所选邮箱服务标识无效')
+  }
+  if (targetInstanceId !== ANCHOR_INSTANCE_ID) await loadInstance(env, targetInstanceId)
   const anchorInstance = configuredAnchor(env)
   // The client never chooses the identity broker URL. Credentials go only to the
   // configured anchor; redirects are forbidden so they cannot escape that origin.
@@ -842,7 +847,10 @@ async function handleHuaweiAnchorLogin(request: Request, env: Env): Promise<Resp
     throw new HttpError(502, 502, '主服务返回的登录凭据无效')
   }
   let localUser: InstanceUserPayload | null = null
-  if (status === 'BOUND') {
+  // The configured broker remains the identity trust root for every target.
+  // Only primary-mailbox activation needs its additional session/role refresh;
+  // a third-party login must not be blocked by that unrelated mailbox endpoint.
+  if (status === 'BOUND' && targetInstanceId === ANCHOR_INSTANCE_ID) {
     localUser = await verifyInstanceUser(anchorInstance, anchor.token)
     if (textValue(localUser.email).toLowerCase() !== anchor.email.toLowerCase()) {
       throw new HttpError(401, 401, '主邮箱会话与华为绑定不匹配')
@@ -1314,9 +1322,11 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
     const result = await acceptWebhook(request, env, webhookMatch[1])
     ctx?.waitUntil((async () => {
       try {
+        const deadline = Date.now() + 24000
         await pollMailboxWakes(env, (event, instanceId, guard) =>
-          enqueueMailPushEvent(env, event, instanceId, Date.now(), guard), result.instanceId)
-        await drainPushOutbox(env)
+          enqueueMailPushEvent(env, event, instanceId, Date.now(), guard), result.instanceId,
+          createPollBudget(deadline - 6000))
+        await drainPushOutbox(env, deadline, 10)
       } catch { console.error('push_webhook_wake_failed') }
     })())
     return jsonResponse(request, env, { accepted: result.accepted })
@@ -1361,6 +1371,9 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
   }
   if (request.method === 'POST' && url.pathname === '/v1/push/devices') {
     return jsonResponse(request, env, await registerPushDevice(request, env, user.platform_user_id))
+  }
+  if (request.method === 'GET' && url.pathname === '/v1/push/status') {
+    return jsonResponse(request, env, await getPushStatus(request, env, user.platform_user_id))
   }
   if (request.method === 'POST' && url.pathname === '/v1/push/devices/unregister') {
     return jsonResponse(request, env, await unregisterPushDevice(request, env, user.platform_user_id))
@@ -1421,15 +1434,25 @@ export default {
     }
   },
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    const deadline = Date.now() + 24000
+    const budget = createPollBudget(deadline - 6000)
+    // Reserve half the source/mail work and half the polling time for ordinary
+    // sources. Unused webhook quota returns to the ordinary scheduler below.
+    budget.remainingSources = 9
+    budget.remainingMails = 20
+    budget.deadline = deadline - 15000
     try {
       await pollMailboxWakes(env, (event, instanceId, guard) =>
-        enqueueMailPushEvent(env, event, instanceId, Date.now(), guard))
+        enqueueMailPushEvent(env, event, instanceId, Date.now(), guard), undefined, budget)
     } catch { console.error('push_webhook_scheduled_failed') }
     try {
+      budget.remainingSources += 9
+      budget.remainingMails += 20
+      budget.deadline = deadline - 6000
       await pollMailboxes(env, (event, instanceId, guard) =>
-        enqueueMailPushEvent(env, event, instanceId, Date.now(), guard))
+        enqueueMailPushEvent(env, event, instanceId, Date.now(), guard), budget)
     } catch { console.error('push_poll_scheduled_failed') }
-    try { await maintainPushOutbox(env) }
+    try { await maintainPushOutbox(env, deadline, 10) }
     catch { console.error('push_scheduled_failed') }
   }
 } satisfies ExportedHandler<Env>

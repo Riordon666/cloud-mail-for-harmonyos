@@ -1,15 +1,15 @@
 ﻿import { pasteboard } from '@kit.BasicServicesKit'
-import { HdsNavigation, HdsNavigationTitleMode, IconStyleMode, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
+import { HdsNavDestination, HdsNavDestinationTitleMode, IconStyleMode, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
 import { LengthMetrics } from '@kit.ArkUI'
+import { NextSectionFocusModifier } from '../common/Api26UiModifiers'
 import Constants from '../common/Constants'
 import { DateTimeUtils } from '../common/DateTimeUtils'
 import { DiagnosticEntry, DiagnosticStage, DiagnosticStore } from '../common/DiagnosticStore'
 import { DiagnosticEnvironment, DiagnosticEnvironmentSnapshot } from '../common/DiagnosticEnvironment'
 import { DiagnosticEnvironmentSection, DiagnosticErrorItem, DiagnosticPrivacyNotice } from '../components/DiagnosticSections'
 
-@Entry
 @Component
-struct DiagnosticsPage {
+export struct DiagnosticsPage {
   @State environment: DiagnosticEnvironmentSnapshot = new DiagnosticEnvironmentSnapshot()
   @State entries: DiagnosticEntry[] = []
   @State report: string = ''
@@ -66,7 +66,7 @@ struct DiagnosticsPage {
   }
 
   build() {
-    HdsNavigation() {
+    HdsNavDestination() {
       Column() {
         Scroll(this.scroller) {
           Column({ space: 16 }) {
@@ -100,7 +100,6 @@ struct DiagnosticsPage {
           label: this.text($r('app.string.diagnostics_back')),
           icon: $r('sys.symbol.chevron_backward'),
           type: IconStyleMode.SMALL,
-          action: () => { this.getUIContext().getRouter().back() }
         },
         menu: {
           maxCount: 1,
@@ -119,8 +118,8 @@ struct DiagnosticsPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -134,11 +133,10 @@ struct DiagnosticsPage {
         }
       }
     })
-    .titleMode(HdsNavigationTitleMode.MINI)
+    .titleMode(HdsNavDestinationTitleMode.MINI)
     .hideBackButton(false)
     .hideToolBar(true)
     .bindToScrollable([this.scroller])
-    .mode(NavigationMode.Stack)
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.background'))
@@ -165,21 +163,24 @@ struct DiagnosticsPage {
           .onClick(() => { this.clearRecords() })
       }.width('100%')
       Text($r('app.string.diagnostics_records_hint'))
+        .attributeModifier(new NextSectionFocusModifier('diagnostic-error-records'))
         .fontSize(Constants.FONT_SIZE_SMALL)
         .fontColor($r('app.color.text_secondary'))
         .margin({ bottom: 8 })
-      if (this.entries.length === 0) {
-        Text($r('app.string.diagnostics_empty'))
-          .fontSize(Constants.FONT_SIZE_COMMON)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
-          .padding({ top: 16, bottom: 16 })
-      } else {
-        ForEach(this.entries, (entry: DiagnosticEntry) => {
-          DiagnosticErrorItem({ entry: entry })
-          Divider().color($r('app.color.divider'))
-        }, (entry: DiagnosticEntry): string => entry.id)
-      }
+      Column() {
+        if (this.entries.length === 0) {
+          Text($r('app.string.diagnostics_empty'))
+            .fontSize(Constants.FONT_SIZE_COMMON)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+            .padding({ top: 16, bottom: 16 })
+        } else {
+          ForEach(this.entries, (entry: DiagnosticEntry) => {
+            DiagnosticErrorItem({ entry: entry })
+            Divider().color($r('app.color.divider'))
+          }, (entry: DiagnosticEntry): string => entry.id)
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).id('diagnostic-error-records')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

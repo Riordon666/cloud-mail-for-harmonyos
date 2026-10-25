@@ -1,6 +1,7 @@
 ﻿import Constants from '../common/Constants'
 import { DraftOwner, DraftService, MailDraft } from '../common/DraftService'
 import { DateTimeUtils } from '../common/DateTimeUtils'
+import { MailScrollGestureModifier } from '../common/Api26UiModifiers'
 import { DraftListDataSource } from '../common/DraftListDataSource'
 import { EmptyState } from '../components/EmptyState'
 import { ComposeParams } from './ComposePage'
@@ -14,6 +15,7 @@ export struct DraftsPage {
   @StorageLink('draftRevision') @Watch('onDraftRevision') draftRevision: number = 0
   @StorageLink('sessionRevision') @Watch('onDraftRevision') sessionRevision: number = 0
   @StorageLink('draftStorageError') draftStorageError: boolean = false
+  @StorageLink('draftRecoveryCount') draftRecoveryCount: number = 0
   @State draftList: MailDraft[] = []
   @State unassignedCount: number = 0
 
@@ -29,6 +31,17 @@ export struct DraftsPage {
     this.draftList = DraftService.getDrafts()
     this.unassignedCount = DraftService.getUnassignedCount()
     this.dataSource.setData(this.draftList)
+  }
+
+  private retryRecovery(): void {
+    try {
+      DraftService.retryRecovery(this.getUIContext().getHostContext() as Context)
+      this.refreshDrafts()
+      this.getUIContext().getPromptAction().openToast({ message: this.resourceText(this.draftStorageError || this.draftRecoveryCount > 0 ?
+        $r('app.string.mailfix_draft_recovery_pending') : $r('app.string.mailfix_draft_recovery_done')) })
+    } catch (err) {
+      this.getUIContext().getPromptAction().openToast({ message: this.resourceText($r('app.string.mailfix_draft_recovery_pending')) })
+    }
   }
 
   private deleteDraft(id: number): void {
@@ -77,7 +90,7 @@ export struct DraftsPage {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      if (this.draftList.length === 0 && this.unassignedCount === 0 && !this.draftStorageError) {
+      if (this.draftList.length === 0 && this.unassignedCount === 0 && !this.draftStorageError && this.draftRecoveryCount === 0) {
         Column() {
           EmptyState({ icon: $r('sys.symbol.doc'), message: '暂无草稿' })
         }
@@ -95,6 +108,15 @@ export struct DraftsPage {
                 .fontSize(Constants.FONT_SIZE_SMALL)
                 .fontColor($r('app.color.danger'))
                 .padding(Constants.PADDING_INNER)
+            }
+          }
+          if (this.draftRecoveryCount > 0 || this.draftStorageError) {
+            ListItem() {
+              Column({ space: 8 }) {
+                Text($r('app.string.mailfix_draft_recovery_notice', this.draftRecoveryCount))
+                  .fontSize(Constants.FONT_SIZE_SMALL).fontColor($r('app.color.text_secondary')).width('100%')
+                Button($r('app.string.mailfix_draft_recheck')).onClick(() => { this.retryRecovery() })
+              }.width('100%').padding(Constants.PADDING_INNER).alignItems(HorizontalAlign.Start)
             }
           }
           if (this.unassignedCount > 0) {
@@ -166,6 +188,7 @@ export struct DraftsPage {
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Off)
+        .attributeModifier(new MailScrollGestureModifier())
         .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
       }
 

@@ -10,105 +10,108 @@ import { ApiException, ApiResponse } from './HttpClient'
 import { PlatformSessionService } from './PlatformSessionService'
 import { SessionService } from './SessionService'
 import { InstanceRegistry } from './InstanceRegistry'
+import { MailInstance } from './InstanceModels'
 import { PushCredentialStore } from './PushCredentialStore'
-import { PushDeviceRequest, PushOpenTarget, PushRegistration, PushRevokeRequest } from './PushModels'
+import { PushCloudStatus, PushDeviceRequest, PushOpenTarget, PushRegistration, PushRevokeRequest,
+  PushSubscription } from './PushModels'
 import { DiagnosticStage, DiagnosticStore } from './DiagnosticStore'
 
 export class PushService {
   private static settings: preferences.Preferences | null = null
-  private static owner: string = ''
-  private static profileId: string = ''
   private static deviceId: string = ''
-  private static enabled: boolean = false
-  private static showPreview: boolean = true
-  private static instanceId: string = ''
-  private static mailboxOwner: string = ''
-  private static cloudPollConsent: boolean = false
+  private static subscriptions: PushSubscription[] = []
+  private static registrations: PushRegistration[] = []
+  private static pendingUnbind: string[] = []
   private static generation: number = 0
   private static token: string = ''
   private static tokenRevision: number = 0
-  private static lastSync: number = 0
-  private static registrations: PushRegistration[] = []
-  private static pendingUnbind: string[] = []
   private static queue: Promise<void> = Promise.resolve()
   private static pendingOpen: PushOpenTarget | null = null
   private static ready: boolean = false
+  private static forceRefreshPending: boolean = false
   private static listener: (token: string) => void = (token: string): void => {
     PushService.tokenRevision++
     PushService.token = token
-    PushService.lastSync = 0
+    for (let index = 0; index < PushService.subscriptions.length; index++) {
+      PushService.subscriptions[index].lastSync = 0
+    }
     PushService.refresh()
   }
 
   static initialize(context: common.UIAbilityContext, ability: UIAbility): void {
     PushService.ready = false
+    PushService.subscriptions = []
+    PushService.registrations = []
+    PushService.token = ''
     AppStorage.setOrCreate('pushEnabled', false)
     AppStorage.setOrCreate('pushStatus', 'off')
     AppStorage.setOrCreate('pushOpenRevision', 0)
     AppStorage.setOrCreate('pushShowPreview', true)
     AppStorage.setOrCreate('pushIsPolling', false)
+    AppStorage.setOrCreate('pushCloudMode', '')
+    AppStorage.setOrCreate('pushLastSuccessAt', 0)
+    AppStorage.setOrCreate('pushNextRetryAt', 0)
+    AppStorage.setOrCreate('pushCheckedAt', 0)
+    AppStorage.setOrCreate('pushFailures', 0)
+    AppStorage.setOrCreate('pushPendingDeliveries', 0)
     try {
       PushService.settings = preferences.getPreferencesSync(context, { name: 'cloud_mail_push' })
       PushService.deviceId = PushService.settings.getSync('deviceId', '') as string
       if (PushService.deviceId === '') { PushService.deviceId = util.generateRandomUUID() }
-      PushService.owner = PushService.settings.getSync('owner', '') as string
-      PushService.profileId = PushService.settings.getSync('profileId', '') as string
-      PushService.enabled = PushService.settings.getSync('enabled', false) as boolean
-      PushService.showPreview = PushService.settings.getSync('showPreview', true) as boolean
-      PushService.instanceId = PushService.settings.getSync('instanceId', '') as string
-      PushService.mailboxOwner = PushService.settings.getSync('mailboxOwner', '') as string
-      PushService.cloudPollConsent = PushService.settings.getSync('cloudPollConsent', false) as boolean
       PushService.pendingUnbind = JSON.parse(PushService.settings.getSync('pendingUnbind', '[]') as string) as string[]
-      if (PushCredentialStore.isDisabled()) {
-        PushService.enabled = false
-        if (PushService.profileId !== '' && !PushService.pendingUnbind.includes(PushService.profileId)) {
-          PushService.pendingUnbind.push(PushService.profileId)
-        }
-        PushService.profileId = ''
-        PushService.owner = ''
-      }
-      try {
-        PushService.registrations = PushCredentialStore.read()
-      } catch (err) {
+      try { PushService.registrations = PushCredentialStore.read() } catch (err) {
         if ((err as BusinessError).code !== 24000002) { throw (err as Error) }
       }
-      if (PushService.enabled && PushService.registrations.length === 0) {
-        // Registration may have succeeded before its response/secret was saved. Retire the
-        // bound profile durably before forgetting it, including after a restored backup.
-        if (PushService.profileId !== '' && !PushService.pendingUnbind.includes(PushService.profileId)) {
-          PushService.pendingUnbind.push(PushService.profileId)
+      const disabled: boolean = PushCredentialStore.isDisabled()
+      const saved: PushSubscription[] | null = PushCredentialStore.readSubscriptions()
+      if (saved !== null) {
+        for (let index = 0; index < saved.length; index++) {
+          const item: PushSubscription = saved[index]
+          if (typeof item.profileId !== 'string' || typeof item.owner !== 'string' ||
+            typeof item.instanceId !== 'string' || typeof item.mailboxOwner !== 'string' ||
+            typeof item.showPreview !== 'boolean' || typeof item.cloudPollConsent !== 'boolean') {
+            throw new Error('Invalid notification consent')
+          }
+          item.lastSync = 0
+          item.lastStatusCheck = 0
+          item.status = 'syncing'
+          item.cloud = new PushCloudStatus()
+          if (!disabled && PushService.registrations.some((row: PushRegistration): boolean =>
+            row.appProfileId === item.profileId && row.deviceId === PushService.deviceId && row.expiresAt > 0)) {
+            PushService.subscriptions.push(item)
+          } else { PushService.queueUnbind(item.profileId) }
         }
-        PushService.settings.putSync('pendingUnbind', JSON.stringify(PushService.pendingUnbind))
-        PushService.settings.flushSync()
-        PushService.owner = ''
-        PushService.profileId = ''
-        PushService.enabled = false
+      } else {
+        // Migrate only locally proven consent, never an enabled preference backup.
+        const profile: string = PushService.settings.getSync('profileId', '') as string
+        if (profile !== '') {
+          const item: PushSubscription = new PushSubscription()
+          item.profileId = profile
+          item.owner = PushService.settings.getSync('owner', '') as string
+          item.instanceId = PushService.settings.getSync('instanceId', '') as string
+          item.mailboxOwner = PushService.settings.getSync('mailboxOwner', '') as string
+          item.showPreview = PushService.settings.getSync('showPreview', true) as boolean
+          item.cloudPollConsent = PushService.settings.getSync('cloudPollConsent', false) as boolean
+          if (!disabled && PushService.settings.getSync('enabled', false) === true &&
+            PushService.registrations.some((row: PushRegistration): boolean =>
+              row.appProfileId === profile && row.deviceId === PushService.deviceId)) {
+            PushService.subscriptions.push(item)
+          } else { PushService.queueUnbind(profile) }
+        }
       }
-      // A backup can contain enabled=false too. Only a matching local secure marker
-      // proves the preference deviceId belongs to this device, regardless of consent.
-      if (PushService.registrations.length === 0 &&
-        PushCredentialStore.readDeviceId() !== PushService.deviceId) {
+      if (PushService.registrations.length === 0 && PushCredentialStore.readDeviceId() !== PushService.deviceId) {
         PushService.deviceId = util.generateRandomUUID()
       }
-      if (!PushService.enabled) {
-        PushService.showPreview = true
-        PushService.instanceId = ''
-        PushService.mailboxOwner = ''
-        PushService.cloudPollConsent = false
-      }
+      // Retire interrupted/legacy profiles durably before recording migration.
+      PushService.settings.putSync('pendingUnbind', JSON.stringify(PushService.pendingUnbind))
+      PushService.settings.flushSync()
+      PushCredentialStore.writeSubscriptions(PushService.subscriptions)
       PushService.persist()
       PushService.ready = true
-      AppStorage.set('pushEnabled', PushService.enabled)
-      AppStorage.set('pushShowPreview', PushService.showPreview)
-      AppStorage.set('pushIsPolling', PushService.enabled &&
-        PushService.instanceId !== InstanceRegistry.getDefaultInstanceId())
-      if (!PushService.enabled && PushService.pendingUnbind.length > 0) {
-        AppStorage.set('pushStatus', 'pending_off')
-      }
+      PushService.publish()
       pushService.on('tokenUpdate', ability, PushService.listener)
     } catch (err) {
       AppStorage.set('pushStatus', 'error')
-      console.error('Push initialization failed')
       DiagnosticStore.error(DiagnosticStage.PUSH, err)
     }
     PushService.refresh()
@@ -122,11 +125,12 @@ export class PushService {
 
   static async enable(context: common.UIAbilityContext, cloudPollConsent: boolean = false,
     consentInstanceId: string = '', consentOwnerEmail: string = ''): Promise<void> {
-    if (!PushService.ready || PlatformSessionService.getToken() === '' ||
-      PlatformSessionService.getHuaweiUserId() === '') { throw new Error('Push platform login required') }
     const owner: string = PlatformSessionService.getHuaweiUserId()
     const instanceId: string = SessionService.getActiveInstanceId()
     const mailboxOwner: string = PushService.currentMailboxOwner()
+    if (!PushService.ready || PlatformSessionService.getToken() === '' || owner === '') {
+      throw new Error('Push platform login required')
+    }
     if (mailboxOwner === '' || SessionService.getToken() === '') { throw new Error('Mailbox login required') }
     const polling: boolean = instanceId !== InstanceRegistry.getDefaultInstanceId()
     if (polling && (!cloudPollConsent || consentInstanceId !== instanceId ||
@@ -138,101 +142,158 @@ export class PushService {
       instanceId !== SessionService.getActiveInstanceId() || mailboxOwner !== PushService.currentMailboxOwner()) {
       throw new Error('Push login changed')
     }
-    if (PushService.owner !== owner || PushService.profileId === '' ||
-      PushService.instanceId !== instanceId || PushService.mailboxOwner !== mailboxOwner) {
-      PushService.owner = owner
-      PushService.profileId = util.generateRandomUUID()
-      PushService.showPreview = true
+    const previousSubscriptions: PushSubscription[] = PushService.subscriptions.slice()
+    let item: PushSubscription | null = PushService.current()
+    if (item === null) {
+      if (PushService.subscriptions.length >= 10) { throw new Error('Push mailbox limit reached') }
+      item = new PushSubscription()
+      item.owner = owner
+      item.profileId = util.generateRandomUUID()
+      item.instanceId = instanceId
+      item.mailboxOwner = mailboxOwner
+      item.cloudPollConsent = polling && cloudPollConsent
+      PushService.subscriptions.push(item)
     }
-    PushService.instanceId = instanceId
-    PushService.mailboxOwner = mailboxOwner
-    PushService.cloudPollConsent = polling && cloudPollConsent
-    PushService.enabled = true
-    PushService.lastSync = 0
+    item.lastSync = 0
     try {
       PushCredentialStore.writeDeviceId(PushService.deviceId)
+      PushCredentialStore.writeSubscriptions(PushService.subscriptions)
       PushService.persist()
       PushCredentialStore.setDisabled(false)
     } catch (err) {
-      PushService.disable()
+      // Enrollment storage failed before native binding/upload. Roll back only
+      // this new consent; do not turn off healthy, independently opted-in mailboxes.
+      PushService.subscriptions = previousSubscriptions
+      try {
+        PushCredentialStore.writeSubscriptions(previousSubscriptions)
+        if (previousSubscriptions.length === 0) { PushCredentialStore.setDisabled(true) }
+      } catch (rollbackError) { PushService.disableAll() }
+      try { PushService.persist() } catch (preferenceError) { console.error('Push preference save failed') }
+      PushService.publish()
       throw (err as Error)
     }
-    AppStorage.set('pushEnabled', true)
-    AppStorage.set('pushShowPreview', PushService.showPreview)
-    AppStorage.set('pushIsPolling', polling)
+    PushService.publish()
+    const selected: PushSubscription = item
     try {
-      await PushService.enqueue((): Promise<void> => PushService.synchronize())
+      await PushService.enqueue((): Promise<void> => PushService.synchronize(selected, undefined, true))
     } catch (err) {
-      AppStorage.set('pushStatus', 'error')
+      if (PushService.isLive(selected)) { selected.status = 'error' }
+      PushService.publish()
       throw (err as Error)
     }
   }
 
   static async setShowPreview(showPreview: boolean): Promise<void> {
-    if (!PushService.ready || !PushService.enabled || !PushService.scopeMatchesCurrent() ||
-      PlatformSessionService.getToken() === '') { throw new Error('Push session required') }
-    if (showPreview === PushService.showPreview) { return }
-    const owner: string = PushService.owner
-    const profile: string = PushService.profileId
-    const generation: number = PushService.generation
+    const item: PushSubscription | null = PushService.current()
+    if (!PushService.ready || item === null || PlatformSessionService.getToken() === '') {
+      throw new Error('Push session required')
+    }
+    if (showPreview === item.showPreview) { return }
     try {
       await PushService.enqueue(async (): Promise<void> => {
-        if (!PushService.isCurrent(owner, profile, generation)) { throw new Error('Push login changed') }
-        await PushService.synchronize(showPreview)
-        if (!PushService.isCurrent(owner, profile, generation) || PushService.showPreview !== showPreview) {
+        if (!PushService.isLive(item)) { throw new Error('Push login changed') }
+        await PushService.synchronize(item, showPreview, true)
+        if (!PushService.isLive(item) || item.showPreview !== showPreview) {
           throw new Error('Push preview not synchronized')
         }
       })
     } catch (err) {
-      if (PushService.enabled && generation === PushService.generation &&
-        owner === PushService.owner && PushService.scopeMatchesCurrent()) {
-        // Enabling content may have reached the server even when its response is lost.
-        // Stop this profile instead of continuing to imply that notifications stay private.
-        if (showPreview) { PushService.disable() } else { AppStorage.set('pushStatus', 'error') }
+      if (PushService.isLive(item)) {
+        // An ambiguous content-reveal request cannot leave the UI claiming privacy.
+        if (showPreview) { PushService.remove(item) } else { item.status = 'error' }
       }
+      PushService.publish()
+      PushService.refresh()
       throw (err as Error)
     }
   }
 
+  // Settings affects this mailbox; global sign-out calls disableAll.
   static disable(): void {
     PushService.generation++
-    PushService.enabled = false
-    // Independent durable tombstone: a preferences write failure must not re-enable push on restart.
-    try { PushCredentialStore.setDisabled(true) } catch (err) { console.error('Push off guard save failed') }
-    PushService.lastSync = 0
+    const item: PushSubscription | null = PushService.current()
+    if (item !== null) { PushService.remove(item) }
     PushService.pendingOpen = null
-    if (PushService.profileId !== '' && !PushService.pendingUnbind.includes(PushService.profileId)) {
-      PushService.pendingUnbind.push(PushService.profileId)
-    }
-    PushService.profileId = ''
-    PushService.owner = ''
-    PushService.instanceId = ''
-    PushService.mailboxOwner = ''
-    PushService.cloudPollConsent = false
-    PushService.showPreview = true
-    try { PushService.persist() } catch (err) { console.error('Push preference save failed') }
-    AppStorage.set('pushEnabled', false)
-    AppStorage.set('pushShowPreview', true)
-    AppStorage.set('pushIsPolling', false)
-    AppStorage.set('pushStatus', 'off')
-    // Local unbinding starts immediately even when an upload is in flight or the server is offline.
-    PushService.flushUnbinds().catch(() => { AppStorage.set('pushStatus', 'pending_off') })
+    PushService.publish()
+    PushService.flushUnbinds().catch(() => { PushService.publish() })
     PushService.refresh()
   }
 
-  static refresh(): void {
+  static disableAll(): void {
+    PushService.generation++
+    for (let index = 0; index < PushService.subscriptions.length; index++) {
+      PushService.queueUnbind(PushService.subscriptions[index].profileId)
+    }
+    PushService.subscriptions = []
+    PushService.pendingOpen = null
+    try { PushCredentialStore.setDisabled(true) } catch (err) { console.error('Push off guard save failed') }
+    try { PushCredentialStore.writeSubscriptions([]) } catch (err) { console.error('Push consent removal failed') }
+    try { PushService.persist() } catch (err) { console.error('Push preference save failed') }
+    PushService.publish()
+    PushService.flushUnbinds().catch(() => { PushService.publish() })
+    PushService.refresh()
+  }
+
+  static refresh(force: boolean = false): void {
     if (!PushService.ready) { return }
-    if (PushService.enabled && !PushService.scopeMatchesCurrent()) { PushService.disable(); return }
-    PushService.enqueue((): Promise<void> => PushService.synchronize()).catch((err: Error) => {
-      AppStorage.set('pushStatus', PushService.enabled ? 'error' : 'pending_off')
-      console.error('Push synchronization failed')
+    if (force && PushService.forceRefreshPending) { return }
+    if (force) { PushService.forceRefreshPending = true }
+    // Viewing another mailbox keeps its independently authorized peers alive.
+    const removed: PushSubscription[] = []
+    for (const item of PushService.subscriptions) {
+      try {
+        if (!PushService.identityMatches(item)) { removed.push(item) }
+      } catch (err) {
+        // A temporarily unreadable secure store is not evidence of logout.
+        // Retain consent, skip this mailbox, and let other mailboxes synchronize.
+        item.status = 'error'
+        DiagnosticStore.error(DiagnosticStage.PUSH, err)
+      }
+    }
+    for (let index = 0; index < removed.length; index++) { PushService.remove(removed[index]) }
+    if (force) {
+      const current: PushSubscription | null = PushService.current()
+      if (current !== null) { current.status = 'syncing' }
+    }
+    PushService.publish()
+    PushService.enqueue(async (): Promise<void> => {
+      await PushService.cleanup()
+      if (PushService.subscriptions.length > 0 && !await notificationManager.isNotificationEnabled()) {
+        PushService.disableAll()
+        if (force) { PushService.forceRefreshPending = false }
+        return
+      }
+      const items: PushSubscription[] = PushService.subscriptions.slice()
+      for (let index = 0; index < items.length; index++) {
+        try { await PushService.synchronize(items[index], undefined, force) } catch (err) {
+          if (PushService.subscriptions.includes(items[index])) { items[index].status = 'error' }
+          if (!(err instanceof ApiException)) { DiagnosticStore.error(DiagnosticStage.PUSH, err) }
+        }
+      }
+      if (force) { PushService.forceRefreshPending = false }
+      PushService.publish()
+    }).catch((err: Error) => {
+      if (force) { PushService.forceRefreshPending = false }
+      if (PushService.current() !== null) { AppStorage.set('pushStatus', 'error') } else { PushService.publish() }
       if (!(err instanceof ApiException)) { DiagnosticStore.error(DiagnosticStage.PUSH, err) }
     })
   }
 
-  static currentProfileId(): string {
-    return PushService.enabled && PushService.scopeMatchesCurrent()
-      ? PushService.profileId : ''
+  static currentProfileId(): string { return PushService.ready ? PushService.current()?.profileId ?? '' : '' }
+
+  static activateOpenTarget(target: PushOpenTarget): boolean {
+    if (!PushService.ready) { return false }
+    const item: PushSubscription | undefined = PushService.subscriptions.find((row: PushSubscription): boolean =>
+      PushOpenTarget.matches(target, row.profileId, row.instanceId, row.mailboxOwner))
+    if (item === undefined) { return false }
+    try {
+      if (!PushService.isLive(item)) { return false }
+      if (SessionService.getActiveInstanceId() !== item.instanceId) {
+        if (!SessionService.switchInstance(item.instanceId)) { return false }
+      }
+    } catch (err) { DiagnosticStore.error(DiagnosticStage.PUSH, err); return false }
+    PushService.publish()
+    return PushService.currentProfileId() === item.profileId
   }
 
   static receiveWant(want: Want): void {
@@ -272,27 +333,92 @@ export class PushService {
     return pending
   }
 
+  private static currentMailboxOwner(): string {
+    return ((AppStorage.get('authEmail') as string | undefined) ?? '').trim().toLowerCase()
+  }
+
+  private static identityMatches(item: PushSubscription): boolean {
+    if (item.owner === '' || item.owner !== PlatformSessionService.getHuaweiUserId()) { return false }
+    if (item.instanceId === SessionService.getActiveInstanceId()) {
+      return SessionService.getToken() !== '' && item.mailboxOwner === PushService.currentMailboxOwner()
+    }
+    const instance: MailInstance | null = InstanceRegistry.find(item.instanceId)
+    return instance !== null && instance.localEmail.trim().toLowerCase() === item.mailboxOwner &&
+      SessionService.getInstanceToken(item.instanceId) !== ''
+  }
+
+  private static isLive(item: PushSubscription): boolean {
+    return PushService.subscriptions.includes(item) && PushService.identityMatches(item)
+  }
+
+  private static current(): PushSubscription | null {
+    return PushService.subscriptions.find((item: PushSubscription): boolean =>
+      item.instanceId === SessionService.getActiveInstanceId() &&
+      item.mailboxOwner === PushService.currentMailboxOwner() && PushService.identityMatches(item)) ?? null
+  }
+
+  private static publish(): void {
+    const item: PushSubscription | null = PushService.current()
+    const cloud: PushCloudStatus = item?.cloud ?? new PushCloudStatus()
+    AppStorage.set('pushEnabled', item !== null)
+    AppStorage.set('pushShowPreview', item?.showPreview ?? true)
+    AppStorage.set('pushIsPolling', item !== null && item.instanceId !== InstanceRegistry.getDefaultInstanceId())
+    AppStorage.set('pushStatus', item?.status ??
+      (PushService.pendingUnbind.length > 0 || PushService.registrations.some((row: PushRegistration): boolean =>
+        !PushService.subscriptions.some((sub: PushSubscription): boolean => sub.profileId === row.appProfileId))
+        ? 'pending_off' : 'off'))
+    AppStorage.set('pushCloudMode', cloud.mode)
+    AppStorage.set('pushLastSuccessAt', cloud.lastSuccessAt)
+    AppStorage.set('pushNextRetryAt', cloud.nextRetryAt)
+    AppStorage.set('pushCheckedAt', cloud.checkedAt)
+    AppStorage.set('pushFailures', cloud.failures)
+    AppStorage.set('pushPendingDeliveries', cloud.pendingDeliveries)
+  }
+
   private static persist(): void {
     if (PushService.settings === null) { return }
+    const item: PushSubscription | null = PushService.current()
+    // Legacy fields are a UI snapshot only; secure v2 consent is authoritative.
     PushService.settings.putSync('deviceId', PushService.deviceId)
-    PushService.settings.putSync('owner', PushService.owner)
-    PushService.settings.putSync('profileId', PushService.profileId)
-    PushService.settings.putSync('enabled', PushService.enabled)
-    PushService.settings.putSync('showPreview', PushService.showPreview)
-    PushService.settings.putSync('instanceId', PushService.instanceId)
-    PushService.settings.putSync('mailboxOwner', PushService.mailboxOwner)
-    PushService.settings.putSync('cloudPollConsent', PushService.cloudPollConsent)
+    PushService.settings.putSync('owner', item?.owner ?? '')
+    PushService.settings.putSync('profileId', item?.profileId ?? '')
+    PushService.settings.putSync('enabled', item !== null)
+    PushService.settings.putSync('showPreview', item?.showPreview ?? true)
+    PushService.settings.putSync('instanceId', item?.instanceId ?? '')
+    PushService.settings.putSync('mailboxOwner', item?.mailboxOwner ?? '')
+    PushService.settings.putSync('cloudPollConsent', item?.cloudPollConsent ?? false)
     PushService.settings.putSync('pendingUnbind', JSON.stringify(PushService.pendingUnbind))
     PushService.settings.flushSync()
   }
 
+  private static queueUnbind(profile: string): void {
+    if (profile !== '' && !PushService.pendingUnbind.includes(profile)) { PushService.pendingUnbind.push(profile) }
+  }
+
+  private static remove(item: PushSubscription): void {
+    PushService.queueUnbind(item.profileId)
+    PushService.subscriptions = PushService.subscriptions.filter((row: PushSubscription): boolean => row !== item)
+    try {
+      PushCredentialStore.writeSubscriptions(PushService.subscriptions)
+      if (PushService.subscriptions.length === 0) { PushCredentialStore.setDisabled(true) }
+      PushService.persist()
+    } catch (err) {
+      // A failed per-mailbox tombstone cannot revive consent after restart.
+      PushService.disableAll()
+    }
+  }
+
   private static async flushUnbinds(): Promise<void> {
     const pending: string[] = PushService.pendingUnbind.slice()
+    let failed: boolean = false
     for (let index = 0; index < pending.length; index++) {
-      await pushService.unbindAppProfileId(pending[index])
-      PushService.pendingUnbind = PushService.pendingUnbind.filter((value: string): boolean => value !== pending[index])
-      PushService.persist()
+      try {
+        await pushService.unbindAppProfileId(pending[index])
+        PushService.pendingUnbind = PushService.pendingUnbind.filter((value: string): boolean => value !== pending[index])
+        PushService.persist()
+      } catch (err) { failed = true }
     }
+    if (failed) { throw new Error('Push local unbinding pending') }
   }
 
   private static async revoke(registration: PushRegistration): Promise<void> {
@@ -301,123 +427,156 @@ export class PushService {
     body.appProfileId = registration.appProfileId
     body.unregisterToken = registration.unregisterToken
     await ExternalHttpClient.post(Constants.CONTROL_API_URL, '/v1/push/devices/revoke', JSON.stringify(body))
-    PushService.registrations = PushService.registrations.filter((item: PushRegistration): boolean =>
+    const next: PushRegistration[] = PushService.registrations.filter((item: PushRegistration): boolean =>
       item.appProfileId !== registration.appProfileId)
-    PushCredentialStore.write(PushService.registrations)
+    PushCredentialStore.write(next)
+    PushService.registrations = next
   }
 
-  private static isCurrent(owner: string, profile: string, generation: number): boolean {
-    return PushService.enabled && generation === PushService.generation && owner === PushService.owner &&
-      profile === PushService.profileId && PushService.scopeMatchesCurrent()
-  }
-
-  private static currentMailboxOwner(): string {
-    return ((AppStorage.get('authEmail') as string | undefined) ?? '').trim().toLowerCase()
-  }
-
-  private static scopeMatchesCurrent(): boolean {
-    return PushService.owner === PlatformSessionService.getHuaweiUserId() &&
-      SessionService.getToken() !== '' &&
-      PushService.instanceId === SessionService.getActiveInstanceId() &&
-      PushService.mailboxOwner !== '' && PushService.mailboxOwner === PushService.currentMailboxOwner()
-  }
-
-  private static async synchronize(preview: boolean | undefined = undefined): Promise<void> {
-    if (!PushService.ready) { return }
-    if (PushService.enabled && !PushService.scopeMatchesCurrent()) {
-      PushService.disable()
-    }
-    await PushService.flushUnbinds()
+  private static async cleanup(): Promise<void> {
+    // Local display protection and cloud credential deletion are independent.
+    // A broken SDK must not retain a reachable cloud polling credential.
+    try { await PushService.flushUnbinds() } catch (err) { console.error('Push local unbinding pending') }
     const stale: PushRegistration[] = PushService.registrations.filter((item: PushRegistration): boolean =>
-      !PushService.enabled || item.appProfileId !== PushService.profileId)
-    for (let index = 0; index < stale.length; index++) { await PushService.revoke(stale[index]) }
-    if (!PushService.enabled) { AppStorage.set('pushStatus', 'off'); return }
-    if (!await notificationManager.isNotificationEnabled()) {
-      PushService.disable()
-      return
+      !PushService.subscriptions.some((row: PushSubscription): boolean => row.profileId === item.appProfileId))
+    for (let index = 0; index < stale.length; index++) {
+      try { await PushService.revoke(stale[index]) } catch (err) { console.error('Push cloud revocation pending') }
     }
-    if (!PushService.enabled || !PushService.scopeMatchesCurrent()) { return }
+  }
+
+  private static async checkStatus(item: PushSubscription, bearer: string, force: boolean): Promise<void> {
+    if (!force && Date.now() - item.lastStatusCheck < 30000) { return }
+    const response: ApiResponse = await ExternalHttpClient.get(Constants.CONTROL_API_URL,
+      '/v1/push/status?deviceId=' + encodeURIComponent(PushService.deviceId) +
+        '&appProfileId=' + encodeURIComponent(item.profileId), bearer)
+    if (!PushService.isLive(item)) { return }
+    const cloud: PushCloudStatus = response.data as PushCloudStatus
+    if (cloud === null || !['ACTIVE', 'AUTH_REQUIRED', 'REVOKED', 'EXPIRED', 'NOT_FOUND'].includes(cloud.state) ||
+      !Number.isFinite(cloud.checkedAt) || cloud.checkedAt <= 0 ||
+      !Number.isFinite(cloud.lastSuccessAt) || cloud.lastSuccessAt < 0 ||
+      !Number.isFinite(cloud.nextRetryAt) || cloud.nextRetryAt < 0 ||
+      !Number.isSafeInteger(cloud.failures) || cloud.failures < 0 ||
+      !Number.isSafeInteger(cloud.pendingDeliveries) || cloud.pendingDeliveries < 0 ||
+      !['direct', 'poll', 'webhook'].includes(cloud.mode)) { throw new Error('Invalid push status') }
+    item.cloud = cloud
+    item.lastStatusCheck = Date.now()
+    if (cloud.state === 'AUTH_REQUIRED') { item.status = 'auth_required' }
+    else if (cloud.state !== 'ACTIVE') { item.status = 'expired'; item.lastSync = 0 }
+    else if (cloud.failures > 0) { item.status = 'retrying' }
+    else { item.status = 'on' }
+    PushService.publish()
+  }
+
+  private static async synchronize(item: PushSubscription, preview: boolean | undefined = undefined,
+    force: boolean = false): Promise<void> {
+    if (!PushService.ready || !PushService.isLive(item)) { return }
+    await PushService.cleanup()
+    if (!await notificationManager.isNotificationEnabled()) { PushService.disableAll(); return }
+    if (!PushService.isLive(item)) { return }
     const bearer: string = PlatformSessionService.getToken()
-    if (bearer === '') { AppStorage.set('pushStatus', 'login'); return }
-    if (preview === undefined && Date.now() - PushService.lastSync < 300000) { return }
-    const owner: string = PushService.owner
-    const profile: string = PushService.profileId
-    const generation: number = PushService.generation
-    AppStorage.set('pushStatus', 'syncing')
+    if (bearer === '') { item.status = 'login'; PushService.publish(); return }
+    const registered: boolean = PushService.registrations.some((row: PushRegistration): boolean =>
+      row.appProfileId === item.profileId && row.expiresAt > 0)
+    if (registered && preview === undefined) {
+      await PushService.checkStatus(item, bearer, force)
+      if (!PushService.isLive(item)) { return }
+      if (!force && item.cloud.state === 'AUTH_REQUIRED') { return }
+      if (!force && Date.now() - item.lastSync < 300000) { return }
+    }
+    const profile: string = item.profileId
+    item.status = 'syncing'
+    PushService.publish()
     if (PushService.token === '') {
-      const tokenRevision: number = PushService.tokenRevision
+      const revision: number = PushService.tokenRevision
       const token: string = await pushService.getToken()
-      if (tokenRevision === PushService.tokenRevision) { PushService.token = token }
+      if (revision === PushService.tokenRevision) { PushService.token = token }
     }
-    if (!PushService.isCurrent(owner, profile, generation)) { return }
+    if (!PushService.isLive(item)) { return }
+    // Persist a narrow revoke-only proof BEFORE any remote side effect. Even a
+    // lost enrollment response followed by offline logout can then be revoked.
+    let prepared: PushRegistration | undefined = PushService.registrations.find((row: PushRegistration): boolean =>
+      row.appProfileId === profile)
+    if (prepared === undefined) {
+      prepared = new PushRegistration()
+      prepared.deviceId = PushService.deviceId
+      prepared.appProfileId = profile
+      prepared.unregisterToken = util.generateRandomUUID().replace(/-/g, '') +
+        util.generateRandomUUID().replace(/-/g, '')
+      const next: PushRegistration[] = PushService.registrations.slice()
+      next.push(prepared)
+      PushCredentialStore.write(next)
+      PushService.registrations = next
+    }
     await pushService.bindAppProfileId(pushCommon.AppProfileType.PROFILE_TYPE_APPLICATION_ACCOUNT, profile)
-    if (!PushService.isCurrent(owner, profile, generation)) {
-      await pushService.unbindAppProfileId(profile)
-      return
-    }
+    if (!PushService.isLive(item)) { await pushService.unbindAppProfileId(profile); return }
     const body: PushDeviceRequest = new PushDeviceRequest()
     body.deviceId = PushService.deviceId
     body.pushToken = PushService.token
     body.appProfileId = profile
-    body.showPreview = preview === undefined ? PushService.showPreview : preview
-    body.instanceId = PushService.instanceId
+    body.unregisterToken = prepared.unregisterToken
+    body.showPreview = preview === undefined ? item.showPreview : preview
+    body.instanceId = item.instanceId
     if (body.instanceId !== InstanceRegistry.getDefaultInstanceId()) {
-      if (!PushService.cloudPollConsent || SessionService.getToken() === '') {
-        throw new Error('Cloud polling consent or mailbox login required')
-      }
+      const mailboxToken: string = item.instanceId === SessionService.getActiveInstanceId() ?
+        SessionService.getToken() : SessionService.getInstanceToken(item.instanceId)
+      if (!item.cloudPollConsent || mailboxToken === '') { throw new Error('Cloud polling consent required') }
       body.cloudPollConsent = true
-      body.mailboxToken = SessionService.getToken()
+      body.mailboxToken = mailboxToken
     }
     let response: ApiResponse
     try {
       response = await ExternalHttpClient.post(Constants.CONTROL_API_URL, '/v1/push/devices',
         JSON.stringify(body), bearer)
     } catch (err) {
-      if (err instanceof ApiException && err.code === 409 && PushService.isCurrent(owner, profile, generation)) {
-        // A retired/expired profile cannot be resurrected. Retire it locally before the next retry.
-        if (!PushService.pendingUnbind.includes(profile)) { PushService.pendingUnbind.push(profile) }
-        PushService.profileId = util.generateRandomUUID()
-        PushService.persist()
+      if (err instanceof ApiException && err.code === 409 && PushService.isLive(item)) {
+        PushService.queueUnbind(profile)
+        item.profileId = util.generateRandomUUID()
+        item.lastSync = 0
+        item.lastStatusCheck = 0
+        try { PushCredentialStore.writeSubscriptions(PushService.subscriptions); PushService.persist() }
+        catch (saveError) { PushService.disableAll() }
         await PushService.flushUnbinds()
       }
       throw (err as Error)
     }
     const registration: PushRegistration = response.data as PushRegistration
     if (registration === null || registration.deviceId !== body.deviceId || registration.appProfileId !== profile ||
-      typeof registration.unregisterToken !== 'string' || registration.unregisterToken === '') {
+      registration.unregisterToken !== prepared.unregisterToken ||
+      !Number.isFinite(registration.expiresAt) || registration.expiresAt <= Date.now()) {
       await pushService.unbindAppProfileId(profile)
       throw new Error('Invalid push registration')
     }
-    PushService.registrations = PushService.registrations.filter((item: PushRegistration): boolean =>
-      item.appProfileId !== profile)
+    PushService.registrations = PushService.registrations.filter((row: PushRegistration): boolean =>
+      row.appProfileId !== profile)
     PushService.registrations.push(registration)
     try { PushCredentialStore.write(PushService.registrations) } catch (err) {
       await pushService.unbindAppProfileId(profile)
       await PushService.revoke(registration)
       throw (err as Error)
     }
-    if (!PushService.isCurrent(owner, profile, generation)) {
+    if (!PushService.isLive(item)) {
       await pushService.unbindAppProfileId(profile)
       await PushService.revoke(registration)
       return
     }
-    if (PushService.showPreview !== body.showPreview) {
-      const previous: boolean = PushService.showPreview
-      PushService.showPreview = body.showPreview
-      try { PushService.persist() } catch (err) {
-        PushService.showPreview = previous
-        PushService.disable()
+    if (item.showPreview !== body.showPreview) {
+      const previous: boolean = item.showPreview
+      item.showPreview = body.showPreview
+      try { PushCredentialStore.writeSubscriptions(PushService.subscriptions); PushService.persist() } catch (err) {
+        item.showPreview = previous
+        PushService.remove(item)
         throw (err as Error)
       }
-      AppStorage.set('pushShowPreview', PushService.showPreview)
     }
     if (body.pushToken !== PushService.token) {
-      // Token rotation can occur while this upload is in flight. Do not throttle the queued rebind.
-      PushService.lastSync = 0
-      AppStorage.set('pushStatus', 'syncing')
+      item.lastSync = 0
+      item.status = 'syncing'
     } else {
-      PushService.lastSync = Date.now()
-      AppStorage.set('pushStatus', 'on')
+      item.lastSync = Date.now()
+      // Enrollment alone is not evidence of cloud-poller health.
+      item.lastStatusCheck = 0
+      await PushService.checkStatus(item, bearer, true)
     }
+    PushService.publish()
   }
 }

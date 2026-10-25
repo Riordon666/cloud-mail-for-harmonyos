@@ -11,7 +11,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "easyGo": "$profile:easy_go",
     "metadata": [
+      {
+        "name": "ohos.arkui.UIMaterial.state",
+        "value": "enable"
+      },
       {
         "name": "client_id",
         "value": "6917611451225531193"

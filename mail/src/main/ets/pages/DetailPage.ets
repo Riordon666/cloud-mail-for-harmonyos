@@ -1,15 +1,21 @@
 ﻿import Constants from "../common/Constants"
 import { ApiException } from '../common/HttpClient'
+import { MailScrollGestureModifier, MailSubjectTypographyModifier, MailWebScrollModifier } from '../common/Api26UiModifiers'
+import { MailPaneLayout } from '../common/MailPaneLayout'
 import { MailDetailParams, MailItem } from '../common/MailModels'
 import { MailService } from '../common/MailService'
+import { MailBodyText } from '../common/MailBodyText'
+import { MailImagePrivacy } from '../common/MailImagePrivacy'
+import { AttachmentDownloadTask } from '../common/AttachmentDownloadTask'
 import { SessionService } from '../common/SessionService'
 import { MailResourceUrl } from '../common/MailResourceUrl'
 import { NativeCapabilities } from '../common/NativeCapabilities'
 import { VerificationCodeCard } from '../components/VerificationCodeCard'
 import { SettingsApi, WebsiteConfig } from '../api/SettingsApi'
 import { ComposeParams } from './ComposePage'
-import { LengthMetrics, PromptAction } from "@kit.ArkUI"
-import { http } from '@kit.NetworkKit'
+import { ContainerReader, LengthMetrics, PromptAction, Size } from "@kit.ArkUI"
+import { deviceInfo } from '@kit.BasicServicesKit'
+import { common } from '@kit.AbilityKit'
 import { fileIo, picker } from '@kit.CoreFileKit'
 import { webview } from '@kit.ArkWeb'
 import { ActionBarButton, ActionBarStyle, BlurStrategy, HdsActionBar, HdsNavDestination, HdsNavDestinationAttribute, ScrollEffectType, hdsMaterial, HdsNavDestinationTitleMode } from "@kit.UIDesignKit"
@@ -34,10 +40,17 @@ export struct DetailPageContent {
   private pageOwnerEmail: string = ''
   private pageApiBaseUrl: string = ''
   private pageActive: boolean = false
-  private downloading: boolean = false
+  @State downloading: boolean = false
+  @State downloadReceived: string = '0.0'
+  @State downloadTotal: string = ''
+  @State allowExternalImages: boolean = false
+  @State trustedImageSender: boolean = false
+  private imageMailId: number = -1
+  private downloadTask: AttachmentDownloadTask | null = null
   @State actionInFlight: boolean = false
   @State detailLoading: boolean = false
   @State detailError: string = ''
+  @State paneSize: Size = { width: 0, height: 0 }
   private detailGeneration: number = 0
   private pageSessionScope: string = ''
 
@@ -95,6 +108,7 @@ export struct DetailPageContent {
     this.pageActive = false
     this.detailGeneration++
     this.isWebAttached = false
+    this.cancelAttachmentDownload()
   }
 
   private isOriginalSession(): boolean {
@@ -114,6 +128,7 @@ export struct DetailPageContent {
     const generation: number = ++this.detailGeneration
     this.detailError = ''
     this.detailLoading = !this.email.detailLoaded
+    this.updateImageConsent()
     this.loadMailContent()
     if (!this.detailLoading) {
       await this.syncOpenedRead(generation)
@@ -124,6 +139,7 @@ export struct DetailPageContent {
       const detail: MailItem = await MailService.loadDetail(target)
       if (generation !== this.detailGeneration || !this.isOriginalSession() || this.email.id !== target.id) { return }
       this.email = detail
+      this.updateImageConsent()
       this.isStarred = detail.starred
       this.emailList = this.emailList.map((item: MailItem) => item.id === detail.id ? detail.copy() : item)
       this.loadMailContent()
@@ -193,7 +209,9 @@ export struct DetailPageContent {
 
   private buildMailDocument(): string {
     if (!this.email.detailLoaded) { return '<html><body></body></html>' }
-    const head: string = '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0" ' +
+    const policy: string = MailImagePrivacy.policy(this.mediaBaseUrl, this.getAttachmentBaseUrl(), this.allowExternalImages)
+    const head: string = '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="' + policy +
+      '"><meta name="viewport" content="width=device-width, initial-scale=1.0" ' +
       'charset="utf-8"><style>html,body{height:auto!important;min-height:1px!important;margin:0;padding:0;' +
       'background:transparent;color:CanvasText;color-scheme:light dark;overflow-wrap:anywhere;}' +
       'img,video{display:block;max-width:100%!important;height:auto!important;}table{max-width:100%!important;}' +
@@ -225,21 +243,139 @@ export struct DetailPageContent {
     return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   }
 
+  private imageSender(): string {
+    return this.email.senderEmail || (this.email.type === 0 ? this.email.email : '')
+  }
+
+  private imageConsentScope(): string {
+    return this.pageInstanceId + '|' + this.pageApiBaseUrl + '|' + this.pageOwnerEmail
+  }
+
+  private updateImageConsent(): void {
+    if (this.imageMailId === this.email.id) { return }
+    this.imageMailId = this.email.id
+    const context: Context = this.getUIContext().getHostContext() as Context
+    this.trustedImageSender = MailImagePrivacy.isTrusted(context, this.imageConsentScope(), this.imageSender())
+    this.allowExternalImages = this.trustedImageSender
+  }
+
+  private async toggleTrustedImages(): Promise<void> {
+    if (!this.requireOriginalSession() || this.imageSender() === '') { return }
+    const id: number = this.email.id
+    const sender: string = this.imageSender()
+    const trust: boolean = !this.trustedImageSender
+    try {
+      if (trust) {
+        const answer = await this.toast.showDialog({
+          title: $r('app.string.mailfix_trust_title'), message: $r('app.string.mailfix_trust_warning', sender),
+          buttons: [
+            { text: $r('app.string.common_cancel'), color: $r('app.color.text_secondary') },
+            { text: $r('app.string.mailfix_trust_sender'), color: $r('app.color.primary') }
+          ]
+        })
+        if (answer.index !== 1) { return }
+      }
+      if (id !== this.email.id || !this.requireOriginalSession()) { return }
+      MailImagePrivacy.setTrusted(this.getUIContext().getHostContext() as Context, this.imageConsentScope(), sender, trust)
+      this.trustedImageSender = trust
+      this.allowExternalImages = trust
+      this.loadMailContent()
+    } catch (err) { this.showToast(this.resourceText($r('app.string.mailfix_image_setting_failed'))) }
+  }
+
+  private resourceText(resource: Resource): string {
+    return this.getUIContext().getHostContext()!.resourceManager.getStringSync(resource.id)
+  }
+
+  private interceptMailNavigation(request: WebResourceRequest): boolean {
+    const url: string = request.getRequestUrl()
+    if (url === 'about:blank' || url.startsWith('about:blank#')) { return false }
+    // Meta refresh and other automatic navigations must not bypass image consent.
+    // User-followed HTTPS links leave the mail Web instead of replacing its CSP.
+    if (request.isMainFrame() && request.isRequestGesture() && /^https:\/\/[^\s/?#@]+(?:[/?#][^\s]*)?$/i.test(url) && this.isOriginalSession()) {
+      const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext
+      context.openLink(url).catch((): void => { this.showToast(this.resourceText($r('app.string.mailfix_open_link_failed'))) })
+    }
+    return true
+  }
+
   build() {
     HdsNavDestination() {
+      if (deviceInfo.apiAvailable('26.0.0')) {
+        ContainerReader({ size: this.paneSize!! }) {
+          this.readerBody()
+        }
+        .width('100%').height('100%')
+      } else {
+        this.readerBody()
+      }
+    }
+    .titleBar({
+      content: {
+        title: { mainTitle: "" },
+        menu: {
+          maxCount: 2,
+          value: [
+            { content: { label: "上一封", icon: $r("sys.symbol.chevron_up"), isEnabled: !this.actionInFlight && this.currentIndex > 0, action: () => { this.prevEmail() } } },
+            { content: { label: "下一封", icon: $r("sys.symbol.chevron_down"), isEnabled: !this.actionInFlight && this.currentIndex < this.emailList.length - 1, action: () => { this.nextEmail() } } }
+          ]
+        }
+      },
+      avoidLayoutSafeArea: true,
+      enableComponentSafeArea: true,
+      style: {
+        scrollEffectOpts: {
+          enableScrollEffect: true,
+          scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
+        },
+        systemMaterialEffect: {
+          materialType: hdsMaterial.MaterialType.ADAPTIVE,
+          materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
+        },
+        originalStyle: {
+          backgroundStyle: { maskExtraHeight: 0 },
+          contentStyle: {
+            titleStyle: { mainTitleColor: $r("app.color.text_primary"), subTitleColor: $r("app.color.text_secondary") },
+            menuStyle: { iconColor: $r("app.color.text_primary") },
+            backIconStyle: { iconColor: $r("app.color.text_primary") }
+          }
+        },
+        scrollEffectStyle: {
+          backgroundStyle: { maskExtraHeight: 0 },
+          contentStyle: {
+            titleStyle: { mainTitleColor: $r("app.color.text_primary"), subTitleColor: $r("app.color.text_secondary") },
+            menuStyle: { iconColor: $r("app.color.text_primary") },
+            backIconStyle: { iconColor: $r("app.color.text_primary") }
+          }
+        }
+      }
+    })
+    .hideBackButton(false)
+    .titleMode(HdsNavDestinationTitleMode.MINI)
+    .bindToScrollable([this.scroller])
+    .onBackPressed(() => { if (this.pathStack !== null) { this.pathStack.pop() } return true })
+    .width("100%").height("100%").backgroundColor($r("app.color.background"))
+  }
+
+  @Builder
+  private readerBody() {
       Stack({ alignContent: Alignment.Bottom }) {
         Scroll(this.scroller) {
         Column() {
           Blank().height(6)
 
           Text(this.email.subject)
+            .attributeModifier(new MailSubjectTypographyModifier())
+            .textAlign(TextAlign.Start)
             .fontSize(22).fontWeight(FontWeight.Bold).fontColor($r("app.color.text_primary"))
             .width("100%").padding({ top: 2, bottom: 8, left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
 
           if (!this.showDetail) {
             Row() {
               Text(this.email.name).fontSize(14).fontColor($r('app.color.success')).maxLines(1)
-              Blank()
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
               Text("详情").fontSize(14).fontColor($r("app.color.primary")).onClick(() => { this.showDetail = true })
             }
             .width("100%").padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 2, bottom: 8 })
@@ -247,27 +383,36 @@ export struct DetailPageContent {
             Column() {
               Row() {
                 Text("发件人：").fontSize(14).fontColor($r("app.color.text_secondary"))
-                Text(this.email.name).fontSize(14).fontColor($r("app.color.text_primary"))
-                Blank()
+                Text(this.email.senderName || this.email.senderEmail).fontSize(14).fontColor($r("app.color.text_primary"))
+                  .layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                 Text("隐藏").fontSize(14).fontColor($r("app.color.primary")).onClick(() => { this.showDetail = false })
               }
               .width("100%").padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, bottom: 2 })
 
               Row() {
                 Blank().width(56)
-                Text(this.email.email).fontSize(13).fontColor($r("app.color.text_secondary"))
+                Text(this.email.senderEmail).fontSize(13).fontColor($r("app.color.text_secondary"))
+                  .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
               }
               .width("100%").padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
 
               Row() {
-                Text("收件人：").fontSize(14).fontColor($r("app.color.text_secondary"))
+                Text("收件人：").fontSize(14).fontColor($r("app.color.text_secondary")).flexShrink(0)
                 Text(this.email.toEmail === '' ? '当前账户' : this.email.toEmail).fontSize(14).fontColor($r("app.color.text_primary"))
+                  .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
               }
               .width("100%").padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE }).margin({ top: 6 })
+
+              if (this.email.cc.length > 0) {
+                Text($r('app.string.mailfix_cc', this.email.cc.join(', '))).fontSize(13)
+                  .fontColor($r('app.color.text_secondary')).width('100%').wordBreak(WordBreak.BREAK_ALL)
+                  .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 6 })
+              }
 
               Row() {
                 Blank().width(56)
                 Text(this.email.toEmail === '' ? this.email.email : this.email.toEmail).fontSize(13).fontColor($r("app.color.text_secondary"))
+                  .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
               }
               .width("100%").padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE }).margin({ top: 2 })
 
@@ -297,41 +442,81 @@ export struct DetailPageContent {
             }.width('100%').padding(20)
           }
 
+          if (this.email.detailLoaded && this.isHtmlMail()) {
+            Column({ space: 8 }) {
+              Text(this.allowExternalImages ? $r('app.string.mailfix_images_allowed') : $r('app.string.mailfix_images_blocked'))
+                .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
+              Flex({ wrap: FlexWrap.Wrap }) {
+                if (!this.allowExternalImages) {
+                  Button($r('app.string.mailfix_images_once')).fontSize(12).margin({ right: 8, bottom: 4 })
+                    .onClick(() => { this.allowExternalImages = true; this.loadMailContent() })
+                }
+                if (this.imageSender() !== '') {
+                  Button(this.trustedImageSender ? $r('app.string.mailfix_untrust_sender') : $r('app.string.mailfix_trust_sender'))
+                    .fontSize(12).margin({ bottom: 4 }).onClick(() => { this.toggleTrustedImages() })
+                }
+              }.width('100%')
+            }.width('100%').padding({ top: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
+          }
+
           Web({ src: 'about:blank', controller: this.webController, renderMode: RenderMode.SYNC_RENDER })
+            .attributeModifier(new MailWebScrollModifier())
             .width('100%')
             .layoutMode(WebLayoutMode.FIT_CONTENT)
             .overScrollMode(OverScrollMode.NEVER)
             .javaScriptAccess(false)
             .imageAccess(true)
             .onlineImageAccess(true)
-            .mixedMode(MixedMode.All)
+            .mixedMode(MixedMode.None)
+            .onOverrideUrlLoading((request: WebResourceRequest): boolean => this.interceptMailNavigation(request))
             .backgroundColor(Color.Transparent)
             .onControllerAttached(() => {
               this.isWebAttached = true
               this.loadMailContent()
             })
 
-          ForEach(this.email.attList, (att: string, index: number) => {
+          if (this.downloading) {
+            Row({ space: 8 }) {
+              LoadingProgress().width(20).height(20)
+              Text(this.downloadTotal === '' ? $r('app.string.mailfix_download_progress', this.downloadReceived) :
+                $r('app.string.mailfix_download_progress_total', this.downloadReceived, this.downloadTotal))
+                .fontSize(12).layoutWeight(1)
+              Button($r('app.string.common_cancel')).fontSize(12).onClick(() => { this.cancelAttachmentDownload() })
+            }.width('100%').padding({ top: 12, bottom: 12 })
+          }
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+            ForEach(this.email.attList, (att: string, index: number) => {
             Row() {
               SymbolGlyph($r("sys.symbol.doc")).fontSize(24).fontColor([$r("app.color.primary")])
               Column() {
                 Text(att).fontSize(14).fontColor($r("app.color.text_primary"))
-                Text("点击下载").fontSize(11).fontColor($r("app.color.primary")).margin({ top: 2 })
+                  .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text($r('app.string.mail_attachment_download')).fontSize(11).fontColor($r("app.color.primary")).margin({ top: 2 })
               }.margin({ left: 12 }).layoutWeight(1).alignItems(HorizontalAlign.Start)
               SymbolGlyph($r("sys.symbol.arrow_down_to_line")).fontSize(20).fontColor([$r("app.color.primary")])
             }
-            .width("100%").padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 14, bottom: 14 })
+            .width(MailPaneLayout.attachmentWidth(this.paneSize.width))
+            .constraintSize({ minHeight: 72 })
+            .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 14, bottom: 14 })
             .backgroundColor($r("app.color.card")).borderRadius(10).margin({ top: 4, bottom: 4 })
+            .accessibilityGroup(true)
+            .accessibilityText($r('app.string.mail_attachment_download_named', att))
             .onClick(() => { this.downloadAttachment(index, att) })
-          })
+            })
+          }
+          .width('100%')
 
           Blank().height(88)
           Blank().layoutWeight(1)
         }
         .width("100%")
+        .constraintSize({ maxWidth: Constants.CONTENT_MAX_WIDTH })
+        .alignItems(HorizontalAlign.Start)
         .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
       }
     .width("100%").height("100%").scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).clip(false)
+    .align(Alignment.TopStart)
+    .attributeModifier(new MailScrollGestureModifier())
 
         Row() {
           HdsActionBar({
@@ -357,54 +542,6 @@ export struct DetailPageContent {
         })
       }
       .width("100%").height("100%")
-    }
-    .titleBar({
-      content: {
-        title: { mainTitle: "" },
-        menu: {
-          maxCount: 2,
-          value: [
-            { content: { label: "上一封", icon: $r("sys.symbol.chevron_up"), isEnabled: !this.actionInFlight && this.currentIndex > 0, action: () => { this.prevEmail() } } },
-            { content: { label: "下一封", icon: $r("sys.symbol.chevron_down"), isEnabled: !this.actionInFlight && this.currentIndex < this.emailList.length - 1, action: () => { this.nextEmail() } } }
-          ]
-        }
-      },
-      avoidLayoutSafeArea: true,
-      enableComponentSafeArea: true,
-      style: {
-        scrollEffectOpts: {
-          enableScrollEffect: true,
-          scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
-        },
-        systemMaterialEffect: {
-          materialType: hdsMaterial.MaterialType.ADAPTIVE,
-          materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
-        },
-        originalStyle: {
-          backgroundStyle: { maskExtraHeight: 0 },
-          contentStyle: {
-            titleStyle: { mainTitleColor: $r("app.color.text_primary"), subTitleColor: $r("app.color.text_secondary") },
-            menuStyle: { iconColor: $r("app.color.text_primary") },
-            backIconStyle: { iconColor: $r("app.color.text_primary") }
-          }
-        },
-        scrollEffectStyle: {
-          backgroundStyle: { maskExtraHeight: 0 },
-          contentStyle: {
-            titleStyle: { mainTitleColor: $r("app.color.text_primary"), subTitleColor: $r("app.color.text_secondary") },
-            menuStyle: { iconColor: $r("app.color.text_primary") },
-            backIconStyle: { iconColor: $r("app.color.text_primary") }
-          }
-        }
-      }
-    })
-    .hideBackButton(false)
-    .titleMode(HdsNavDestinationTitleMode.MINI)
-    .bindToScrollable([this.scroller])
-    .onBackPressed(() => { if (this.pathStack !== null) { this.pathStack.pop() } return true })
-    .width("100%").height("100%").backgroundColor($r("app.color.background"))
   }
 
   private prevEmail(): void {
@@ -494,7 +631,9 @@ export struct DetailPageContent {
       }
       if (generation !== this.detailGeneration || !this.requireCompleteDetail()) { return }
       const prefix: string = this.email.subject.indexOf('Fwd:') === 0 ? '' : 'Fwd: '
-      const params: ComposeParams = new ComposeParams('', '', '', prefix + this.email.subject, this.email.body, 'forward', this.email.id)
+      const body: string = this.email.htmlContent !== '' && this.email.body === this.email.htmlContent ?
+        MailBodyText.fromHtml(this.email.htmlContent) : this.email.body
+      const params: ComposeParams = new ComposeParams('', '', '', prefix + this.email.subject, body, 'forward', this.email.id)
       this.setComposeOrigin(params)
       this.pathStack.pushPathByName('ComposePage', params)
     } catch (err) {
@@ -555,43 +694,50 @@ export struct DetailPageContent {
       this.showToast('附件地址无效')
       return
     }
-    const request: http.HttpRequest = http.createHttp()
+    const task: AttachmentDownloadTask = new AttachmentDownloadTask()
+    this.downloadTask = task
     this.downloading = true
+    this.downloadReceived = '0.0'
+    this.downloadTotal = ''
     try {
-      const response: http.HttpResponse = await request.request(this.getAttachmentUrl(this.email.attachmentKeys[index]), {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        usingCache: false,
-        connectTimeout: 10000,
-        readTimeout: 30000
-      })
-      if (!this.isOriginalSession()) { return }
-      if (response.responseCode < 200 || response.responseCode >= 300) {
-        this.showToast('下载附件失败')
-        return
-      }
-      const content: ArrayBuffer = response.result as ArrayBuffer
       const context: Context = this.getUIContext().getHostContext() as Context
+      const tempPath: string = await task.download(context, this.getAttachmentUrl(this.email.attachmentKeys[index]),
+        (received: number, total: number): void => {
+          if (!this.isOriginalSession()) { task.cancel(); return }
+          this.downloadReceived = (received / (1024 * 1024)).toFixed(1)
+          this.downloadTotal = total > 0 ? (total / (1024 * 1024)).toFixed(1) : ''
+        })
+      if (!this.isOriginalSession()) { return }
       const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions()
       options.newFileNames = [filename]
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context)
       const destinations: string[] = await documentPicker.save(options)
-      if (destinations.length === 0 || !this.isOriginalSession()) {
+      if (destinations.length === 0 || !this.isOriginalSession() || task.isCancelled()) {
         return
       }
       const file: fileIo.File = fileIo.openSync(destinations[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)
       try {
-        fileIo.writeSync(file.fd, content)
+        await fileIo.copyFile(tempPath, file.fd)
+        await fileIo.fsync(file.fd)
       } finally {
         fileIo.closeSync(file)
       }
       this.showToast('附件已保存')
     } catch (err) {
-      this.showToast('下载附件失败，请重试')
+      if (this.isOriginalSession()) {
+        const reason: string = err instanceof Error ? err.message : ''
+        this.showToast(this.resourceText(reason === 'DOWNLOAD_CANCELLED' ? $r('app.string.mailfix_download_cancelled') :
+          (reason === 'DOWNLOAD_TOO_LARGE' ? $r('app.string.mailfix_download_too_large') : $r('app.string.mailfix_download_failed'))))
+      }
     } finally {
       this.downloading = false
-      request.destroy()
+      if (this.downloadTask === task) { this.downloadTask = null }
+      task.cleanup()
     }
+  }
+
+  private cancelAttachmentDownload(): void {
+    if (this.downloadTask !== null) { this.downloadTask.cancel() }
   }
 
   private getAttachmentUrl(key: string): string {

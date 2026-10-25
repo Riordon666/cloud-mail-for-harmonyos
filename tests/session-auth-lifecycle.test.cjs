@@ -70,6 +70,7 @@ function harness(options = {}) {
     const app = { get: key => state.get(key), set: (key, value) => state.set(key, value),
       setOrCreate: (key, value) => state.set(key, value) }
     const imports = {
+      '@kit.BasicServicesKit': { deviceInfo: { apiAvailable: () => false } },
       '@kit.ArkData': { preferences },
       '@kit.NetworkKit': { http: { RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' },
         HttpDataType: { STRING: 'STRING' }, createHttp: () => ({ request: async (url, request) => {
@@ -106,7 +107,8 @@ function harness(options = {}) {
     const { PlatformSessionService } = load('common', 'PlatformSessionService')
     load('common', 'RequestScope')
     load('common', 'DateTimeUtils')
-    load('common', 'DiagnosticStore')
+    const { DiagnosticStore } = load('common', 'DiagnosticStore')
+    load('common', 'HttpRequestPolicy')
     load('common', 'HttpClient')
     load('common', 'ExternalHttpClient')
     const { AuthApi } = load('api', 'AuthApi')
@@ -116,7 +118,8 @@ function harness(options = {}) {
     const { AuthService } = load('common', 'AuthService')
     AuthService.initialize({})
     return { models, registry: InstanceRegistry, session: SessionService, platform: PlatformSessionService,
-      login: LoginInstanceService, instances: InstanceService, auth: AuthService, authApi: AuthApi }
+      login: LoginInstanceService, instances: InstanceService, auth: AuthService, authApi: AuthApi,
+      diagnostics: DiagnosticStore }
   }
   const h = { ...boot(), calls, events, tokens, faults, preferencesByName, get state() { return state },
     restart: () => Object.assign(h, boot()) }
@@ -148,6 +151,54 @@ test('secure token write failure cannot activate new mailbox metadata with an ol
 test('registry persistence failure after a successful token write quarantines that mailbox across restart', () => {
   const h = harness(); h.signInExternal(); h.faults.preferenceFlush = 'cloud_mail_instances'
   assert.throws(() => h.session.saveSession('new-token', 'other@external.example', 'admin', 'Admin', 99))
+  assert.equal(h.session.getToken(), '')
+  assert.equal(h.session.getInstanceToken('external'), '')
+  h.faults.preferenceFlush = ''; h.restart()
+  assert.equal(h.session.getToken(), '')
+})
+
+test('failed instance activation preserves the old URL and token as one request scope', async () => {
+  const h = harness(); h.signInExternal()
+  h.session.saveInstanceSession(new h.models.MailInstance('second', 'Second', 'https://second.example/api',
+    'second.example', 'second@second.example', 'user', 'member', 8), 'second-token')
+  const revision = h.state.get('sessionRevision')
+  h.faults.preferenceFlush = 'cloud_mail_instances'
+  assert.throws(() => h.session.switchInstance('second'), /保存邮箱服务信息失败/)
+  assert.equal(h.session.getActiveInstanceId(), 'external')
+  assert.equal(h.session.getApiBaseUrl(), externalBase)
+  assert.equal(h.session.getToken(), 'external-mailbox-token')
+  assert.equal(h.state.get('activeInstanceId'), 'external')
+  assert.equal(h.state.get('sessionRevision'), revision)
+  assert.equal(h.preferencesByName.get('cloud_mail_instances').get('activeInstanceId'), 'external')
+  await h.authApi.getCurrentUser()
+  assert.equal(h.calls.at(-1).url, externalBase + '/my/loginUserInfo')
+  assert.equal(h.calls.at(-1).token, 'external-mailbox-token')
+  h.faults.preferenceFlush = ''; h.restart()
+  assert.equal(h.session.getActiveInstanceId(), 'external')
+  assert.equal(h.session.getToken(), 'external-mailbox-token')
+})
+
+test('failed metadata and active removal writes never publish candidate routing state', async () => {
+  const h = harness(); h.signInExternal()
+  h.faults.preferenceFlush = 'cloud_mail_instances'
+  assert.throws(() => h.registry.updateMetadata('external', 'Changed', 'https://changed.example/api',
+    'changed.example'), /保存邮箱服务信息失败/)
+  assert.equal(h.registry.find('external').displayName, 'external')
+  assert.equal(h.session.getApiBaseUrl(), externalBase)
+  assert.throws(() => h.registry.remove('external'), /保存邮箱服务信息失败/)
+  assert.ok(h.registry.find('external'))
+  assert.equal(h.session.getActiveInstanceId(), 'external')
+  await h.authApi.getCurrentUser()
+  assert.equal(h.calls.at(-1).url, externalBase + '/my/loginUserInfo')
+  assert.equal(h.calls.at(-1).token, 'external-mailbox-token')
+})
+
+test('removing an active mailbox fails closed when its registry write fails', () => {
+  const h = harness(); h.signInExternal()
+  h.faults.preferenceFlush = 'cloud_mail_instances'
+  assert.throws(() => h.session.removeInstanceSession('external'), /保存邮箱服务信息失败/)
+  assert.equal(h.session.getActiveInstanceId(), 'external')
+  assert.equal(h.session.getApiBaseUrl(), externalBase)
   assert.equal(h.session.getToken(), '')
   assert.equal(h.session.getInstanceToken('external'), '')
   h.faults.preferenceFlush = ''; h.restart()
@@ -357,7 +408,7 @@ test('UNBOUND reauthorization also clears anchor metadata when its secure token 
 })
 
 for (const activeAnchor of [false, true]) {
-  test('BOUND reauthorization refreshes the anchor credential without forcing activation: activeAnchor=' + activeAnchor, async () => {
+  test('BOUND reauthorization verifies and refreshes only the active anchor: activeAnchor=' + activeAnchor, async () => {
     const h = harness({ request: (call, fallback) => call.url.endsWith('/auth/huawei-anchor') ? reply(bootstrap({
       token: 'renewed-platform', anchor: { status: 'BOUND', token: 'renewed-anchor', email: 'owner@anchor.example' }
     })) : fallback(call) })
@@ -365,7 +416,8 @@ for (const activeAnchor of [false, true]) {
     if (activeAnchor) h.session.switchInstance(h.registry.getDefaultInstanceId())
     h.platform.requireReauthorization()
     await h.login.reauthorizeHuawei('fixture-code')
-    assert.equal(h.session.getInstanceToken(h.registry.getDefaultInstanceId()), 'renewed-anchor')
+    assert.equal(h.session.getInstanceToken(h.registry.getDefaultInstanceId()), activeAnchor ? 'renewed-anchor' : 'stale-anchor')
+    assert.equal(h.calls.some(call => call.url === anchorBase + '/my/loginUserInfo'), activeAnchor)
     assert.equal(h.session.getInstanceToken('external'), 'external-mailbox-token')
     assert.equal(h.session.getActiveInstanceId(), activeAnchor ? h.registry.getDefaultInstanceId() : 'external')
     assert.equal(h.session.getToken(), activeAnchor ? 'renewed-anchor' : 'external-mailbox-token')
@@ -378,7 +430,8 @@ test('a mismatched BOUND anchor profile cannot update the platform or any cached
   const h = harness({ request: (call, fallback) => call.url.endsWith('/auth/huawei-anchor') ? reply(bootstrap({
     token: 'renewed-platform', anchor: { status: 'BOUND', token: 'renewed-anchor', email: 'wrong@anchor.example' }
   })) : fallback(call) })
-  h.signInExternal(); h.saveMailbox(h.registry.getDefaultInstanceId(), 'previous-anchor'); h.platform.requireReauthorization()
+  h.signInExternal(); h.saveMailbox(h.registry.getDefaultInstanceId(), 'previous-anchor')
+  h.session.switchInstance(h.registry.getDefaultInstanceId()); h.platform.requireReauthorization()
   const tokens = [...h.tokens]
   await assert.rejects(h.login.reauthorizeHuawei('fixture-code'), error => error.code === -1)
   assert.deepEqual([...h.tokens], tokens)
@@ -408,14 +461,21 @@ for (const phase of ['bootstrap', 'anchor-profile']) {
       if (call.url === anchorBase + '/my/loginUserInfo') { entered.resolve(); return gate.promise }
       return fallback(call)
     } })
-    h.signInExternal(); h.saveMailbox('second', 'second-token'); h.platform.requireReauthorization()
+    h.signInExternal(); h.saveMailbox('second', 'second-token')
+    if (phase === 'anchor-profile') {
+      h.saveMailbox(h.registry.getDefaultInstanceId(), 'previous-anchor')
+      h.session.switchInstance(h.registry.getDefaultInstanceId())
+    }
+    const originalInstance = h.session.getActiveInstanceId()
+    const originalToken = h.session.getToken()
+    h.platform.requireReauthorization()
     const pending = h.login.reauthorizeHuawei('fixture-code')
     await entered.promise
-    h.session.switchInstance('second'); h.session.switchInstance('external')
+    h.session.switchInstance('second'); h.session.switchInstance(originalInstance)
     gate.resolve(phase === 'bootstrap' ? reply(bootstrap({ token: 'late-platform' })) : reply({ email: 'owner@anchor.example' }))
     await assert.rejects(pending, error => error.code === 409)
     assert.equal(h.platform.getToken(), '')
-    assert.equal(h.session.getToken(), 'external-mailbox-token')
+    assert.equal(h.session.getToken(), originalToken)
   })
 }
 
@@ -429,6 +489,7 @@ test('anchor renewal refuses a different canonical Huawei identity', async () =>
   assert.equal(h.platform.getHuaweiUserId(), user.huaweiUserId)
   assert.equal(h.state.get('platformReauthRequired'), true)
   assert.equal(h.session.getToken(), 'external-mailbox-token')
+  assert.deepEqual(h.diagnostics.snapshot().map(entry => entry.code), ['CM-API-409'])
 })
 
 test('anchor renewal cannot save after switching away and back', async () => {
@@ -470,9 +531,10 @@ for (const status of [200, 401]) {
     await entered.promise
     h.platform.save(bootstrap({ token: 'other-owner-token', user: { ...user, huaweiUserId: 'other-owner' } }))
     gate.resolve(reply({ bindings: [] }, status))
-    await assert.rejects(pending, error => error.code === 409)
+    await assert.rejects(pending, error => error.code === -2 && error.diagnosticId === '')
     assert.equal(h.calls.length, 1)
     assert.equal(h.platform.getToken(), 'other-owner-token')
+    assert.deepEqual(h.diagnostics.snapshot().map(entry => entry.code), status === 401 ? ['CM-API-401'] : [])
   })
 }
 
@@ -487,10 +549,62 @@ test('a platform 401 after switching away and back never clears or refreshes the
   await entered.promise
   h.session.switchInstance('second'); h.session.switchInstance('external')
   gate.resolve(reply(null, 401))
-  await assert.rejects(pending, error => error.code === 409)
+  await assert.rejects(pending, error => error.code === -2 && error.diagnosticId === '')
   assert.equal(h.calls.length, 1)
   assert.equal(h.platform.getToken(), 'platform-current')
+  assert.deepEqual(h.diagnostics.snapshot().map(entry => entry.code), ['CM-API-401'])
 })
+
+test('same-mailbox profile refresh cancels stale bindings without duplicate conflict diagnostics', async () => {
+  const gate = deferred(), entered = deferred()
+  const h = harness({ request: (call, fallback) => {
+    if (call.url.endsWith('/me/bindings')) { entered.resolve(); return gate.promise }
+    return fallback(call)
+  } })
+  h.signInExternal()
+  const instance = h.session.getActiveInstanceId(), token = h.session.getToken()
+  const owner = h.platform.getHuaweiUserId(), revision = h.state.get('sessionRevision')
+  const pending = h.instances.loadMyBindings()
+  await entered.promise
+  assert.equal((await h.auth.refreshSession()).success, true)
+  assert.equal(h.session.getActiveInstanceId(), instance)
+  assert.equal(h.session.getToken(), token)
+  assert.equal(h.platform.getHuaweiUserId(), owner)
+  assert.ok(h.state.get('sessionRevision') > revision)
+  gate.resolve(reply({ bindings: [] }))
+  await assert.rejects(pending, error => error.code === -2 && error.diagnosticId === '')
+  assert.equal(h.diagnostics.count(), 0)
+  assert.equal(h.calls.length, 2)
+})
+
+test('session change before a platform operation starts cancels without sending or recording a conflict', async () => {
+  const h = harness(); h.signInExternal(); h.saveMailbox('second', 'second-token')
+  const pending = h.instances.loadMyBindings()
+  h.session.switchInstance('second')
+  await assert.rejects(pending, error => error.code === -2 && error.diagnosticId === '')
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.session.getActiveInstanceId(), 'second')
+  assert.equal(h.session.getToken(), 'second-token')
+  assert.equal(h.diagnostics.count(), 0)
+})
+
+for (const status of [200, 409]) {
+  test('real platform conflict remains one routed diagnostic: HTTP ' + status, async () => {
+    const h = harness({ request: (call, fallback) => call.url.endsWith('/me/bindings') ? {
+      responseCode: status, header: { 'content-type': 'application/json' },
+      result: JSON.stringify({ code: 409, data: null, message: 'fixture binding conflict' })
+    } : fallback(call) })
+    h.signInExternal()
+    await assert.rejects(h.instances.loadMyBindings(), error => error.code === 409 && error.diagnosticId !== '')
+    const entries = h.diagnostics.snapshot()
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].code, 'CM-API-409')
+    assert.equal(entries[0].request, 'external GET api/platform/me/bindings')
+    assert.equal(entries[0].httpStatus, status)
+    assert.equal(h.platform.getToken(), 'platform-current')
+    assert.equal(h.session.getToken(), 'external-mailbox-token')
+  })
+}
 
 test('same-owner automatic anchor renewal retries the expired operation successfully', async () => {
   const h = harness({ request: (call, fallback) => call.url.endsWith('/me/bindings') && call.token === 'platform-current' ?
@@ -500,6 +614,72 @@ test('same-owner automatic anchor renewal retries the expired operation successf
   assert.equal(h.platform.getToken(), 'platform-renewed')
   assert.equal(h.calls.length, 3)
   assert.equal(h.calls[2].token, 'platform-renewed')
+})
+
+test('concurrent expired platform operations share one renewal and both retry successfully', async () => {
+  const gate = deferred(), entered = deferred()
+  const h = harness({ request: (call, fallback) => {
+    if (call.url.endsWith('/me/bindings') && call.token === 'platform-current') return reply(null, 401)
+    if (call.url.endsWith('/auth/anchor')) { entered.resolve(); return gate.promise }
+    return fallback(call)
+  } })
+  h.signInExternal(); h.saveMailbox(h.registry.getDefaultInstanceId(), 'anchor-token')
+  const pending = Promise.all([h.instances.loadMyBindings(), h.instances.loadMyBindings()])
+  await entered.promise
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.calls.filter(call => call.url.endsWith('/auth/anchor')).length, 1)
+  gate.resolve(reply(bootstrap({ token: 'platform-renewed' })))
+  assert.deepEqual(await pending, [[], []])
+  assert.equal(h.platform.getToken(), 'platform-renewed')
+  assert.equal(h.state.get('platformReauthRequired'), false)
+})
+
+test('a shared platform renewal cannot cross a mailbox revision and a later session can renew independently', async () => {
+  const gates = []
+  const h = harness({ request: (call, fallback) => {
+    if (call.url.endsWith('/auth/anchor')) { const gate = deferred(); gates.push(gate); return gate.promise }
+    return fallback(call)
+  } })
+  h.signInExternal(); h.saveMailbox('second', 'second-token'); h.saveMailbox(h.registry.getDefaultInstanceId(), 'anchor-token')
+  const first = h.instances.ensurePlatformSession(true)
+  const joined = h.instances.ensurePlatformSession(true)
+  assert.equal(gates.length, 1)
+  h.session.switchInstance('second')
+  const current = h.instances.ensurePlatformSession(true)
+  assert.equal(gates.length, 2)
+  gates[0].resolve(reply(bootstrap({ token: 'stale-platform' })))
+  assert.deepEqual(await Promise.all([first, joined]), [false, false])
+  gates[1].resolve(reply(bootstrap({ token: 'current-platform' })))
+  assert.equal(await current, true)
+  assert.equal(h.platform.getToken(), 'current-platform')
+  assert.equal(h.session.getToken(), 'second-token')
+})
+
+test('failed shared renewal is cleared so an explicit retry can recover', async () => {
+  let fail = true
+  const h = harness({ request: (call, fallback) => call.url.endsWith('/auth/anchor') && fail ? reply(null, 503) : fallback(call) })
+  h.signInExternal(); h.saveMailbox(h.registry.getDefaultInstanceId(), 'anchor-token')
+  assert.deepEqual(await Promise.all([h.instances.ensurePlatformSession(true), h.instances.ensurePlatformSession(true)]), [false, false])
+  assert.equal(h.calls.filter(call => call.url.endsWith('/auth/anchor')).length, 1)
+  fail = false
+  assert.equal(await h.instances.ensurePlatformSession(true), true)
+  assert.equal(h.platform.getToken(), 'platform-renewed')
+})
+
+test('third-party reauthorization does not contact an unavailable anchor or cache its unverified new token', async () => {
+  const h = harness({ request: (call, fallback) => {
+    if (call.url.endsWith('/auth/huawei-anchor')) return reply(bootstrap({ token: 'renewed-platform',
+      anchor: { status: 'BOUND', token: 'unverified-anchor', email: 'owner@anchor.example' } }))
+    if (call.url.startsWith(anchorBase)) return reply(null, 503)
+    return fallback(call)
+  } })
+  h.signInExternal(); h.saveMailbox(h.registry.getDefaultInstanceId(), 'previous-anchor')
+  h.platform.requireReauthorization()
+  await h.login.reauthorizeHuawei('fixture-code')
+  assert.equal(h.platform.getToken(), 'renewed-platform')
+  assert.equal(h.session.getToken(), 'external-mailbox-token')
+  assert.equal(h.session.getInstanceToken(h.registry.getDefaultInstanceId()), 'previous-anchor')
+  assert.equal(h.calls.some(call => call.url.startsWith(anchorBase)), false)
 })
 
 test('binding cleanup synchronizes the authoritative role and persists demotion', async () => {
@@ -522,8 +702,9 @@ test('late cleanup response cannot overwrite a newer owner role', async () => {
   await entered.promise
   h.platform.save(bootstrap({ token: 'new-owner-token', user: { ...user, huaweiUserId: 'new-owner', platformRole: 'SUPER_ADMIN' } }))
   gate.resolve(reply({ instanceId: 'external', platformRole: 'MEMBER' }))
-  await assert.rejects(pending, error => error.code === 409)
+  await assert.rejects(pending, error => error.code === -2 && error.diagnosticId === '')
   assert.equal(h.platform.getRole(), 'SUPER_ADMIN')
+  assert.equal(h.diagnostics.count(), 0)
 })
 
 for (const snapshot of [[0, 'time'], [1.5, 'time'], [NaN, 'time'], [42, '']]) {

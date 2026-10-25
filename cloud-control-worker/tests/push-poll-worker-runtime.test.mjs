@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +12,7 @@ const CONTROL = 'https://control.poll.test'
 const BASE = 'https://mail.poll.test/api'
 const SESSION = 'synthetic-mailbox-session-only'
 const bundle = await build({ stdin: { contents: `
-  import {preparePollRegistration,pollMailboxes,pollMailboxWakes} from './src/push-poll.ts';
+  import {preparePollRegistration,pollMailboxes,pollMailboxWakes,createPollBudget} from './src/push-poll.ts';
   import {enqueueMailPushEvent,registerPushDevice} from './src/push.ts';
   import {PushError} from './src/push-common.ts';
   export default {async fetch(request,env) {
@@ -36,8 +36,10 @@ const bundle = await build({ stdin: { contents: `
           if(event.emailId===body.failAfter) throw new PushError(502,'synthetic lost acknowledgement');
           return result;
         };
-        if(path==='/wake') await pollMailboxWakes(env,enqueue,body.instanceId);
-        else await pollMailboxes(env,enqueue);
+        const budget=createPollBudget(body.expired ? Date.now()-1 : Date.now()+18000);
+        if(body.mailBudget!==undefined)budget.remainingMails=body.mailBudget;
+        if(path==='/wake') await pollMailboxWakes(env,enqueue,body.instanceId,budget);
+        else await pollMailboxes(env,enqueue,budget);
         return Response.json({ok:true});
       }
       return new Response('',{status:404});
@@ -102,11 +104,14 @@ async function fixture(t) {
     platformUserId: 1, localUserKey: '17', localEmail: 'owner@poll.test', baseUrl: BASE }
   const device = async (ctx = context) => {
     const now = Date.now()
+    const proof = createHmac('sha256', 'synthetic-unused-platform-secret')
+      .update('push-revoke-v1\n' + ctx.deviceId + '\n' + ctx.appProfileId).digest('base64url')
+    const proofHash = createHash('sha256').update(proof).digest('base64url')
     await query(`INSERT INTO push_device(app_profile_id,device_id,platform_user_id,binding_id,local_user_key,local_email,
       push_token,token_hash,revoke_hash,status,created_at,updated_at,expires_at)
-      VALUES(?,?,?,?,?,?,'synthetic-push-token',?,'synthetic-revoke','ACTIVE',?,?,?)`,
+      VALUES(?,?,?,?,?,?,'synthetic-push-token',?,?,'ACTIVE',?,?,?)`,
     ctx.appProfileId, ctx.deviceId, ctx.platformUserId, ctx.bindingId, ctx.localUserKey, ctx.localEmail,
-    randomUUID(), now - 1000, now, now + 86400000)
+    randomUUID(), proofHash, now - 1000, now, now + 86400000)
   }
   await device()
   const register = (body = {}, ctx = context, pause = false) => call('/register', { context: ctx,
@@ -228,12 +233,44 @@ test('poll 401/403 and identity changes clear credentials and enter AUTH_REQUIRE
   await f.poll()
   assert.deepEqual(await f.query('SELECT status,encrypted_token,token_hash FROM push_poll_source'),
     [{ status: 'AUTH_REQUIRED', encrypted_token: '', token_hash: '' }])
+  assert.deepEqual(await f.query('SELECT last_error_code,failures,last_success_at FROM push_poll_source'),
+    [{ last_error_code: 'AUTH_REQUIRED', failures: 1, last_success_at: 0 }])
   f.state.code = 200
   await f.register()
   f.state.userId = '18'
   await f.poll()
   assert.deepEqual(await f.query('SELECT status,encrypted_token FROM push_poll_source'), [{ status: 'AUTH_REQUIRED', encrypted_token: '' }])
   assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_event'), [{ n: 0 }])
+})
+
+test('poll health records a bounded transient category and clears it after verified recovery', async t => {
+  const f = await fixture(t)
+  await f.register()
+  f.state.status = 503
+  await f.poll()
+  assert.deepEqual(await f.query('SELECT status,last_error_code,failures,last_success_at FROM push_poll_source'),
+    [{ status: 'ACTIVE', last_error_code: 'TEMPORARY_FAILURE', failures: 1, last_success_at: 0 }])
+  f.state.status = 200
+  await f.poll()
+  const [row] = await f.query('SELECT status,last_error_code,failures,last_success_at FROM push_poll_source')
+  assert.equal(row.status, 'ACTIVE'); assert.equal(row.last_error_code, ''); assert.equal(row.failures, 0)
+  assert.ok(row.last_success_at > 0)
+})
+
+test('poll deadline starts no remote work and mail budget persists an exact resumable prefix', async t => {
+  const f = await fixture(t)
+  await f.register()
+  f.requests.length = 0
+  await f.poll({ expired: true })
+  assert.equal(f.requests.length, 0)
+  f.state.list = Array.from({ length: 8 }, (_, index) => mail(String(index + 1)))
+  await f.poll({ mailBudget: 3 })
+  assert.deepEqual(await f.query('SELECT cursor_email_id FROM push_poll_source'), [{ cursor_email_id: '3' }])
+  assert.deepEqual(await f.query('SELECT email_id FROM push_event ORDER BY email_id'),
+    [{ email_id: '1' }, { email_id: '2' }, { email_id: '3' }])
+  f.state.list = f.state.list.slice(3)
+  await f.poll()
+  assert.deepEqual(await f.query('SELECT cursor_email_id FROM push_poll_source'), [{ cursor_email_id: '8' }])
 })
 
 test('poll revocation and base URL changes delete credentials immediately and fence in-flight responses', async t => {
@@ -305,19 +342,42 @@ test('poll exact string IDs beyond JS safe integer remain lossless; missing brie
     [{ email_id: '9007199254740993', account_id: '0', local_user_key: '17' }])
 })
 
-test('poll scheduler caps global minute work at ten scopes and deletes ciphertext on binding, user and device expiry', async t => {
-  const f = await fixture(t)
+async function populateSources(f, total) {
   await f.register()
-  for (let index = 0; index < 11; index++) {
-    const next = { ...f.context, appProfileId: randomUUID(), deviceId: randomUUID() }
+  for (let owner = 2; owner <= total; owner++) {
+    const localUserKey = String(100 + owner)
+    const localEmail = 'fixture-' + owner + '@poll.test'
+    await f.query('INSERT INTO platform_user(platform_user_id,huawei_user_id,open_id) VALUES(?,?,?)',
+      owner, 'owner-' + owner, 'open-' + owner)
+    await f.query("INSERT INTO instance_binding(binding_id,platform_user_id,instance_id,local_user_key,local_email) VALUES(?,?,'external',?,?)",
+      owner, owner, localUserKey, localEmail)
+    const next = { ...f.context, appProfileId: randomUUID(), deviceId: randomUUID(),
+      platformUserId: owner, bindingId: owner, localUserKey, localEmail }
+    f.state.userId = localUserKey; f.state.email = localEmail
     await f.device(next)
-    assert.equal((await f.register({}, next)).status, 200)
+    assert.equal((await f.register({ mailboxToken: SESSION + ':' + owner }, next)).status, 200)
   }
+  f.state.handler = async (request, url) => {
+    const owner = Number((request.headers.get('Authorization') || '').split(':').at(-1)) || 1
+    const data = url.pathname.endsWith('/my/loginUserInfo') ?
+      { userId: owner === 1 ? '17' : String(100 + owner), email: owner === 1 ? 'owner@poll.test' : 'fixture-' + owner + '@poll.test' }
+      : { list: [] }
+    return new miniflare.Response(JSON.stringify({ code: 200, data }))
+  }
+}
+
+test('poll scheduler processes more than ten scopes with an eighteen-source bound and retains later work', async t => {
+  const f = await fixture(t)
+  await populateSources(f, 20)
   f.requests.length = 0
   await f.due()
   await Promise.all([f.call('/poll'), f.call('/poll')])
-  assert.equal(f.requests.filter(row => row.path === '/api/my/loginUserInfo').length, 10)
-  assert.equal(f.requests.filter(row => row.path === '/api/email/list').length, 10)
+  assert.equal(f.requests.filter(row => row.path === '/api/my/loginUserInfo').length, 18)
+  assert.equal(f.requests.filter(row => row.path === '/api/email/list').length, 18)
+  assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_poll_source WHERE last_success_at>0'), [{ n: 18 }])
+  await f.query('UPDATE push_poll_tick SET minute=-1')
+  await f.call('/poll')
+  assert.equal(f.requests.filter(row => row.path === '/api/email/list').length, 20)
   await f.query('UPDATE push_device SET expires_at=0')
   await f.poll()
   assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_poll_source'), [{ n: 0 }])
@@ -405,22 +465,17 @@ test('webhook wake never steals an existing source lease and retains a durable r
   assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_webhook_wake'), [{ n: 0 }])
 })
 
-test('webhook wake processes at most ten sources, coalesces concurrent calls and resumes the remaining batch', async t => {
+test('webhook wake drains eighteen sources in bounded batches, coalesces calls and resumes the remainder', async t => {
   const f = await fixture(t)
-  await f.register()
-  for (let index = 0; index < 11; index++) {
-    const next = { ...f.context, appProfileId: randomUUID(), deviceId: randomUUID() }
-    await f.device(next)
-    await f.register({}, next)
-  }
+  await populateSources(f, 20)
   f.requests.length = 0
   await f.addWake()
   await Promise.all([f.call('/wake'), f.call('/wake')])
-  assert.equal(f.requests.length, 20)
-  assert.deepEqual(await f.query("SELECT COUNT(*) n FROM push_poll_source WHERE last_wake_key<>''"), [{ n: 10 }])
+  assert.equal(f.requests.length, 36)
+  assert.deepEqual(await f.query("SELECT COUNT(*) n FROM push_poll_source WHERE last_wake_key<>''"), [{ n: 18 }])
   assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_webhook_wake'), [{ n: 1 }])
   await f.resumeWake()
-  assert.equal(f.requests.length, 24)
+  assert.equal(f.requests.length, 40)
   assert.deepEqual(await f.query('SELECT COUNT(*) n FROM push_webhook_wake'), [{ n: 0 }])
 })
 

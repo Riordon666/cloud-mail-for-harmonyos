@@ -62,22 +62,19 @@ export class InstanceRegistry {
   }
 
   static save(instance: MailInstance): void {
-    const previous: MailInstance[] = InstanceRegistry.instances.slice()
+    const next: MailInstance[] = InstanceRegistry.instances.slice()
     let replaced: boolean = false
-    for (let index = 0; index < InstanceRegistry.instances.length; index++) {
-      if (InstanceRegistry.instances[index].instanceId === instance.instanceId) {
-        InstanceRegistry.instances[index] = instance
+    for (let index = 0; index < next.length; index++) {
+      if (next[index].instanceId === instance.instanceId) {
+        next[index] = instance
         replaced = true
         break
       }
     }
     if (!replaced) {
-      InstanceRegistry.instances.push(instance)
+      next.push(instance)
     }
-    try { InstanceRegistry.persist() } catch (err) {
-      InstanceRegistry.instances = previous
-      throw (err as Error)
-    }
+    InstanceRegistry.commit(next, InstanceRegistry.activeInstanceId)
   }
 
   static updateSession(instanceId: string, email: string, role: string, roleName: string,
@@ -101,10 +98,13 @@ export class InstanceRegistry {
 
   static updateMetadata(instanceId: string, displayName: string, apiBaseUrl: string = '',
     originHost: string = ''): boolean {
-    const instance: MailInstance | null = InstanceRegistry.find(instanceId)
-    if (instance === null) {
+    const previous: MailInstance | null = InstanceRegistry.find(instanceId)
+    if (previous === null) {
       return false
     }
+    const instance: MailInstance = new MailInstance(previous.instanceId, previous.displayName,
+      previous.apiBaseUrl, previous.originHost, previous.localEmail, previous.localRole,
+      previous.localRoleName, previous.accountId, previous.instanceRole)
     let changed: boolean = false
     if (displayName !== '' && instance.displayName !== displayName) {
       instance.displayName = displayName
@@ -119,7 +119,7 @@ export class InstanceRegistry {
       changed = true
     }
     if (changed) {
-      InstanceRegistry.persist()
+      InstanceRegistry.save(instance)
     }
     return changed
   }
@@ -128,8 +128,7 @@ export class InstanceRegistry {
     if (InstanceRegistry.find(instanceId) === null) {
       return false
     }
-    InstanceRegistry.activeInstanceId = instanceId
-    InstanceRegistry.persist()
+    InstanceRegistry.commit(InstanceRegistry.instances, instanceId)
     return true
   }
 
@@ -149,11 +148,9 @@ export class InstanceRegistry {
     if (!removed) {
       return false
     }
-    InstanceRegistry.instances = next
-    if (InstanceRegistry.activeInstanceId === instanceId) {
-      InstanceRegistry.activeInstanceId = InstanceRegistry.DEFAULT_INSTANCE_ID
-    }
-    InstanceRegistry.persist()
+    const nextActiveId: string = InstanceRegistry.activeInstanceId === instanceId ?
+      InstanceRegistry.DEFAULT_INSTANCE_ID : InstanceRegistry.activeInstanceId
+    InstanceRegistry.commit(next, nextActiveId)
     return true
   }
 
@@ -194,12 +191,36 @@ export class InstanceRegistry {
   }
 
   private static persist(): void {
+    InstanceRegistry.persistValues(InstanceRegistry.instances, InstanceRegistry.activeInstanceId)
+  }
+
+  // Publish a routing change only after persistence succeeds. A failed write must never
+  // pair a new instance URL with the previous mailbox's still-active token.
+  private static commit(instances: MailInstance[], activeInstanceId: string): void {
+    if (InstanceRegistry.registryPreferences === null) {
+      throw new Error('保存邮箱服务信息失败，请检查设备存储后重试')
+    }
+    try {
+      InstanceRegistry.persistValues(instances, activeInstanceId)
+    } catch (err) {
+      // putSync mutates the Preferences cache even when flushSync fails. Restore that
+      // cache too, so a later unrelated flush cannot accidentally commit this candidate.
+      try { InstanceRegistry.persist() } catch (restoreError) {
+        console.error('restore instance registry preferences failed')
+      }
+      throw (err as Error)
+    }
+    InstanceRegistry.instances = instances
+    InstanceRegistry.activeInstanceId = activeInstanceId
+  }
+
+  private static persistValues(instances: MailInstance[], activeInstanceId: string): void {
     if (InstanceRegistry.registryPreferences === null) {
       return
     }
     try {
-      InstanceRegistry.registryPreferences.putSync('instances', JSON.stringify(InstanceRegistry.instances))
-      InstanceRegistry.registryPreferences.putSync('activeInstanceId', InstanceRegistry.activeInstanceId)
+      InstanceRegistry.registryPreferences.putSync('instances', JSON.stringify(instances))
+      InstanceRegistry.registryPreferences.putSync('activeInstanceId', activeInstanceId)
       InstanceRegistry.registryPreferences.flushSync()
     } catch (err) {
       throw new Error('保存邮箱服务信息失败，请检查设备存储后重试')

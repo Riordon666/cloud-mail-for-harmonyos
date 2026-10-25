@@ -26,6 +26,11 @@ import {
 
 @Component
 export struct InstanceManagementPage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
   onInstanceSwitched?: () => void
   private scroller: Scroller = new Scroller()
   private addSheetScroller: Scroller = new Scroller()
@@ -135,7 +140,7 @@ export struct InstanceManagementPage {
 
           if (this.getAvailableInstanceCount() > 0) {
             ListItem() {
-              this.SectionHeader('可绑定服务', this.getAvailableInstanceCount())
+              this.SectionHeader(this.text($r('app.string.review_ui_available_services')), this.getAvailableInstanceCount())
             }
           }
 
@@ -153,7 +158,7 @@ export struct InstanceManagementPage {
                 SymbolGlyph($r('sys.symbol.externaldrive'))
                   .fontSize(40)
                   .fontColor([$r('app.color.text_tertiary')])
-                Text(this.keyword === '' ? '暂无可用邮箱服务' : '没有匹配的邮箱服务')
+                Text(this.keyword === '' ? this.text($r('app.string.review_ui_no_available_mail_services')) : this.text($r('app.string.review_ui_no_matching_mail_services')))
                   .fontSize(Constants.FONT_SIZE_COMMON)
                   .fontColor($r('app.color.text_secondary'))
               }
@@ -213,8 +218,8 @@ export struct InstanceManagementPage {
           scrollEffectOpts: {
             enableScrollEffect: true,
             scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-            blurEffectiveStartOffset: LengthMetrics.vp(0),
-            blurEffectiveEndOffset: LengthMetrics.vp(20)
+            blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+            blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
           },
           systemMaterialEffect: {
             materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -429,7 +434,7 @@ export struct InstanceManagementPage {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      Button(item.bindingStatus === 'ACTIVE' ? '登录' : '绑定', {
+      Button(item.bindingStatus === 'ACTIVE' ? this.text($r('app.string.review_ui_sign_in')) : this.text($r('app.string.review_ui_link')), {
         type: ButtonType.Capsule,
         stateEffect: true,
         buttonStyle: ButtonStyleMode.EMPHASIZED,
@@ -520,8 +525,8 @@ export struct InstanceManagementPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -661,7 +666,7 @@ export struct InstanceManagementPage {
     HdsNavDestination() {
       Scroll(this.addSheetScroller) {
         Column({ space: Constants.GAP_MEDIUM }) {
-          Text('只有平台超级管理员可以登记新服务。系统会先验证地址是否为兼容的 Cloud Mail 实例。')
+          Text(this.text($r('app.string.review_ui_only_platform_super_administrators_can_register_services_the_addr')))
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
@@ -678,7 +683,7 @@ export struct InstanceManagementPage {
               this.serviceAddress = value
             })
 
-          TextInput({ placeholder: '服务名称（可选）', text: this.serviceName })
+          TextInput({ placeholder: this.text($r('app.string.review_ui_service_name_optional')), text: this.serviceName })
             .width('100%')
             .height(52)
             .fontColor($r('app.color.text_primary'))
@@ -690,7 +695,7 @@ export struct InstanceManagementPage {
               this.serviceName = value
             })
 
-          Button(this.submitting ? '正在验证' : '验证并添加', {
+          Button(this.submitting ? this.text($r('app.string.review_ui_verifying')) : this.text($r('app.string.review_ui_verify_and_add')), {
             type: ButtonType.Capsule,
             stateEffect: true,
             buttonStyle: ButtonStyleMode.EMPHASIZED,
@@ -712,12 +717,12 @@ export struct InstanceManagementPage {
     }
     .titleBar({
       content: {
-        title: { mainTitle: '添加邮箱服务' },
+        title: { mainTitle: this.text($r('app.string.review_ui_add_mail_service')) },
         menu: {
           maxCount: 1,
           value: [{
             content: {
-              label: '关闭',
+              label: this.text($r('app.string.review_ui_close')),
               icon: $r('sys.symbol.xmark'),
               type: IconStyleMode.SMALL,
               isEnabled: true,
@@ -733,8 +738,8 @@ export struct InstanceManagementPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -777,12 +782,12 @@ export struct InstanceManagementPage {
           .width('100%')
           .alignItems(HorizontalAlign.Start)
 
-          Text('请输入该服务自己的完整邮箱与密码。密码只会直发该服务，不会保存到云笺集中心。')
+          Text(this.text($r('app.string.review_ui_enter_your_full_address_and_password_for_this_service_the_passwor')))
             .fontSize(Constants.FONT_SIZE_SMALL)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
 
-          TextInput({ placeholder: '完整邮箱地址', text: this.bindEmail })
+          TextInput({ placeholder: this.text($r('app.string.review_ui_full_email_address')), text: this.bindEmail })
             .width('100%')
             .height(52)
             .type(InputType.Email)
@@ -795,7 +800,7 @@ export struct InstanceManagementPage {
               this.bindEmail = value
             })
 
-          TextInput({ placeholder: '邮箱密码', text: this.bindPassword })
+          TextInput({ placeholder: this.text($r('app.string.review_ui_mailbox_password')), text: this.bindPassword })
             .width('100%')
             .height(52)
             .type(InputType.Password)
@@ -809,7 +814,7 @@ export struct InstanceManagementPage {
               this.bindPassword = value
             })
 
-          Button(this.submitting ? '正在验证' : '验证并绑定', {
+          Button(this.submitting ? this.text($r('app.string.review_ui_verifying')) : this.text($r('app.string.review_ui_verify_and_link')), {
             type: ButtonType.Capsule,
             stateEffect: true,
             buttonStyle: ButtonStyleMode.EMPHASIZED,
@@ -831,12 +836,12 @@ export struct InstanceManagementPage {
     }
     .titleBar({
       content: {
-        title: { mainTitle: '绑定邮箱服务' },
+        title: { mainTitle: this.text($r('app.string.review_ui_link_mail_service')) },
         menu: {
           maxCount: 1,
           value: [{
             content: {
-              label: '关闭',
+              label: this.text($r('app.string.review_ui_close')),
               icon: $r('sys.symbol.xmark'),
               type: IconStyleMode.SMALL,
               isEnabled: true,
@@ -852,8 +857,8 @@ export struct InstanceManagementPage {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -923,24 +928,24 @@ export struct InstanceManagementPage {
     }
     const displayName: string = this.editingInstanceName.trim()
     if (displayName === '') {
-      this.showToast('请输入邮箱服务名称')
+      this.showToast(this.text($r('app.string.review_ui_enter_a_mail_service_name')))
       return
     }
     this.managingInstance = true
     try {
       await InstanceService.renamePlatformInstance(item.instanceId, displayName)
       this.clearInstanceEditor()
-      this.showToast('邮箱服务名称已更新')
+      this.showToast(this.text($r('app.string.review_ui_mail_service_name_updated')))
       await this.refreshInstances()
     } catch (err) {
-      this.showToast(err instanceof Error && err.message !== '' ? err.message : '修改邮箱服务名称失败')
+      this.showToast(err instanceof Error && err.message !== '' ? err.message : this.text($r('app.string.review_ui_could_not_rename_mail_service')))
     }
     this.managingInstance = false
   }
 
   private confirmDeleteInstance(item: PlatformInstance): void {
     if (this.isAnchorInstance(item)) {
-      this.showToast('云笺集主服务不可删除')
+      this.showToast(this.text($r('app.string.review_ui_the_default_service_cannot_be_deleted')))
       return
     }
     this.getUIContext().showAlertDialog({
@@ -972,13 +977,13 @@ export struct InstanceManagementPage {
       await InstanceService.deletePlatformInstance(item.instanceId)
       this.clearInstanceEditor()
       this.loadLocalInstances()
-      this.showToast('邮箱服务已删除')
+      this.showToast(this.text($r('app.string.review_ui_mail_service_deleted')))
       if (wasActive && this.onInstanceSwitched) {
         this.onInstanceSwitched()
       }
       await this.refreshInstances()
     } catch (err) {
-      this.showToast(err instanceof Error && err.message !== '' ? err.message : '删除邮箱服务失败')
+      this.showToast(err instanceof Error && err.message !== '' ? err.message : this.text($r('app.string.review_ui_could_not_delete_mail_service')))
     }
     this.managingInstance = false
   }
@@ -1004,7 +1009,7 @@ export struct InstanceManagementPage {
       }
       // A failed directory request is not evidence that a saved service was removed.
       this.platformDirectoryLoaded = false
-      this.showToast('暂时无法读取平台实例，已显示本机服务')
+      this.showToast(this.text($r('app.string.review_ui_platform_services_unavailable_showing_local_services')))
     } finally {
       if (this.pageActive && sequence === this.refreshSequence) {
         this.loading = false
@@ -1025,7 +1030,7 @@ export struct InstanceManagementPage {
       }
     } catch (err) {
       if (this.pageActive) {
-        this.showToast(err instanceof Error ? err.message : '华为账号授权失败，请重试')
+        this.showToast(err instanceof Error ? err.message : this.text($r('app.string.review_ui_huawei_authorization_failed_try_again')))
       }
     } finally {
       if (this.pageActive) {
@@ -1046,8 +1051,9 @@ export struct InstanceManagementPage {
   }
 
   private async addInstance(): Promise<void> {
+    if (this.submitting) { return }
     if (this.serviceAddress.trim() === '') {
-      this.showToast('请输入邮箱服务地址')
+      this.showToast(this.text($r('app.string.review_ui_enter_a_mail_service_address')))
       return
     }
     this.submitting = true
@@ -1056,10 +1062,10 @@ export struct InstanceManagementPage {
       this.serviceAddress = ''
       this.serviceName = ''
       this.showAddSheet = false
-      this.showToast('邮箱服务已添加')
+      this.showToast(this.text($r('app.string.review_ui_mail_service_added')))
       await this.refreshInstances()
     } catch (err) {
-      this.showToast(err instanceof Error && err.message !== '' ? err.message : '添加邮箱服务失败')
+      this.showToast(err instanceof Error && err.message !== '' ? err.message : this.text($r('app.string.review_ui_could_not_add_mail_service')))
     }
     this.submitting = false
   }
@@ -1080,7 +1086,7 @@ export struct InstanceManagementPage {
     this.showBindSheet = false
     this.submitting = false
     this.loadLocalInstances()
-    this.showToast('邮箱服务绑定成功')
+    this.showToast(this.text($r('app.string.review_ui_mail_service_linked')))
   }
 
   private switchTo(instance: MailInstance): void {
@@ -1089,14 +1095,14 @@ export struct InstanceManagementPage {
     }
     const switched: boolean = InstanceService.switchInstance(instance.instanceId)
     if (!switched) {
-      this.showToast('该服务需要重新登录')
+      this.showToast(this.text($r('app.string.review_ui_sign_in_to_this_service_again')))
       const platformInstance: PlatformInstance | null = this.findPlatformInstance(instance.instanceId)
       if (platformInstance !== null) {
         this.openBindSheet(platformInstance)
       }
       return
     }
-    this.showToast('已切换至 ' + instance.displayName)
+    this.showToast(this.text($r('app.string.review_ui_switched_to')) + instance.displayName)
     if (this.onInstanceSwitched) {
       this.onInstanceSwitched()
     }
@@ -1208,12 +1214,12 @@ export struct InstanceManagementPage {
 
   private getInstanceRoleLabel(role: string): string {
     if (role === 'INSTANCE_OWNER') {
-      return '实例所有者'
+      return this.text($r('app.string.review_ui_service_owner'))
     }
     if (role === 'INSTANCE_ADMIN') {
-      return '实例管理员'
+      return this.text($r('app.string.review_ui_service_administrator'))
     }
-    return '成员'
+    return this.text($r('app.string.review_ui_member'))
   }
 
   private showToast(message: string): void {

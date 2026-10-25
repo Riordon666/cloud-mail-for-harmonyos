@@ -2,13 +2,20 @@
 import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { LengthMetrics } from '@kit.ArkUI'
 import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
+import { RequestScope } from '../common/RequestScope'
 import Constants from '../common/Constants'
 import { AdminResult, AdminService, GlobalMail, GlobalMailPageResult } from '../common/AdminService'
-import { AdminRequestGate, AdminRequestTicket } from '../common/AdminRequestScope'
+import { AdminRequestGate, AdminRequestScope, AdminRequestTicket } from '../common/AdminRequestScope'
 import { EmptyState } from '../components/EmptyState'
 
 @Component
 export struct GlobalMailPage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
+  @State isSubmitting: boolean = false
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('adminMailRevision') @Watch('onMailRevision') mailRevision: number = 0
@@ -61,23 +68,23 @@ export struct GlobalMailPage {
   build() {
     HdsNavDestination() {
       if (this.authRole !== 'admin') {
-        EmptyState({ icon: $r('sys.symbol.envelope'), message: '仅管理员可访问全部邮件' })
+        EmptyState({ icon: $r('sys.symbol.envelope'), message: this.text($r('app.string.review_ui_only_administrators_can_manage_all_mail')) })
       } else {
         Stack() {
           Scroll(this.scroller) {
             Column({ space: Constants.GAP_MEDIUM }) {
-              Text('全部邮件')
+              Text(this.text($r('app.string.review_ui_all_mail')))
                 .fontSize(Constants.FONT_SIZE_TITLE)
                 .fontWeight(FontWeight.Bold)
                 .fontColor($r('app.color.text_primary'))
                 .width('100%')
-              Text('按发件人、收件人、主题和时间筛选；删除操作会立即从管理列表移除。')
+              Text(this.text($r('app.string.review_ui_filter_by_sender_recipient_subject_and_time_deletions_take_effect')))
                 .fontSize(Constants.FONT_SIZE_COMMON)
                 .fontColor($r('app.color.text_secondary'))
                 .width('100%')
 
               Column({ space: Constants.GAP_SMALL }) {
-                TextInput({ placeholder: '发件人', text: this.senderKeyword })
+                TextInput({ placeholder: this.text($r('app.string.review_ui_sender')), text: this.senderKeyword })
                   .height(44)
                   .fontColor($r('app.color.text_primary'))
                   .placeholderColor($r('app.color.text_tertiary'))
@@ -86,7 +93,7 @@ export struct GlobalMailPage {
                   .borderRadius(Constants.RADIUS_SMALL)
                   .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
                   .onChange((value: string) => { this.senderKeyword = value; this.scheduleSearch() })
-                TextInput({ placeholder: '收件人', text: this.recipientKeyword })
+                TextInput({ placeholder: this.text($r('app.string.review_ui_recipient')), text: this.recipientKeyword })
                   .height(44)
                   .fontColor($r('app.color.text_primary'))
                   .placeholderColor($r('app.color.text_tertiary'))
@@ -95,7 +102,7 @@ export struct GlobalMailPage {
                   .borderRadius(Constants.RADIUS_SMALL)
                   .padding({ left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
                   .onChange((value: string) => { this.recipientKeyword = value; this.scheduleSearch() })
-                TextInput({ placeholder: '主题', text: this.subjectKeyword })
+                TextInput({ placeholder: this.text($r('app.string.review_ui_subject')), text: this.subjectKeyword })
                   .height(44)
                   .fontColor($r('app.color.text_primary'))
                   .placeholderColor($r('app.color.text_tertiary'))
@@ -118,17 +125,17 @@ export struct GlobalMailPage {
                 Toggle({ type: ToggleType.Checkbox, isOn: this.isAllFilteredSelected() })
                   .selectedColor($r('app.color.primary'))
                   .onChange((selected: boolean) => { this.toggleAllFiltered(selected) })
-                Text('全选当前结果（已选 ' + this.selectedMailIds.length.toString() + ' 封）')
+                Text(this.text($r('app.string.review_ui_select_loaded_results')) + this.selectedMailIds.length.toString() + this.text($r('app.string.review_ui_selected')))
                   .fontSize(Constants.FONT_SIZE_SMALL)
                   .fontColor($r('app.color.text_secondary'))
                   .margin({ left: 8 })
                 Blank()
-                Button('批量删除', { type: ButtonType.Normal, stateEffect: true })
+                Button(this.text($r('app.string.review_ui_delete_selected')), { type: ButtonType.Normal, stateEffect: true })
                   .height(34)
-                  .enabled(this.selectedMailIds.length > 0)
                   .fontSize(Constants.FONT_SIZE_SMALL)
                   .fontColor($r('app.color.danger'))
                   .backgroundColor($r('app.color.card'))
+                  .enabled(!this.isSubmitting && this.selectedMailIds.length > 0)
                   .onClick(() => { this.openBatchDeleteDialog() })
               }
               .width('100%')
@@ -137,7 +144,7 @@ export struct GlobalMailPage {
                 Text($r('app.string.admin_loading'))
                   .fontColor($r('app.color.text_secondary'))
               } else if (this.getFilteredMails().length === 0) {
-                EmptyState({ icon: $r('sys.symbol.envelope'), message: '没有匹配的邮件', iconSize: 40 })
+                EmptyState({ icon: $r('sys.symbol.envelope'), message: this.text($r('app.string.review_ui_no_matching_mail')), iconSize: 40 })
                   .height(220)
               } else {
                 Column({ space: Constants.GAP_SMALL }) {
@@ -174,15 +181,15 @@ export struct GlobalMailPage {
       }
     }
     .titleBar({
-      content: { title: { mainTitle: '全部邮件' } },
+      content: { title: { mainTitle: this.text($r('app.string.review_ui_all_mail')) } },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: true,
       style: {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -206,7 +213,9 @@ export struct GlobalMailPage {
 
   @Builder
   private TimeFilterButton(label: string) {
-    Button(label, { type: ButtonType.Normal, stateEffect: true })
+    Button(label === '今天' ? $r('app.string.review_ui_today') :
+      (label === '本周' ? $r('app.string.review_ui_this_week') : $r('app.string.review_ui_all')),
+      { type: ButtonType.Normal, stateEffect: true })
       .height(32)
       .fontSize(Constants.FONT_SIZE_SMALL)
       .fontColor(this.timeFilter === label ? $r('sys.color.icon_on_primary') : $r('app.color.text_secondary'))
@@ -238,24 +247,25 @@ export struct GlobalMailPage {
             .margin({ left: 8 })
         }
         .width('100%')
-        Text('发：' + item.sender)
+        Text(this.text($r('app.string.review_ui_from')) + item.sender)
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ top: 5 })
-        Text('收：' + item.recipient)
+        Text(this.text($r('app.string.review_ui_to')) + item.recipient)
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ top: 3 })
-        Button('删除', { type: ButtonType.Normal, stateEffect: true })
+        Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
           .height(30)
           .fontSize(Constants.FONT_SIZE_SMALL)
           .fontColor($r('app.color.danger'))
           .backgroundColor($r('app.color.background'))
           .margin({ top: 8 })
+          .enabled(!this.isSubmitting)
           .onClick(() => { this.openSingleDeleteDialog(item.id) })
       }
       .layoutWeight(1)
@@ -276,28 +286,30 @@ export struct GlobalMailPage {
         .height('100%')
         .backgroundColor($r('app.color.overlay'))
       Column({ space: Constants.GAP_MEDIUM }) {
-        Text('删除邮件')
+        Text(this.text($r('app.string.review_ui_delete_mail')))
           .fontSize(Constants.FONT_SIZE_TITLE)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('确定删除选中的 ' + this.deleteMailIds.length.toString() + ' 封邮件吗？此操作会立即生效。')
+        Text(this.text($r('app.string.review_ui_delete_the_selected')) + this.deleteMailIds.length.toString() + this.text($r('app.string.review_ui_messages_this_takes_effect_immediately')))
           .fontSize(Constants.FONT_SIZE_COMMON)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
         Row() {
-          Button('取消', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_cancel')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('app.color.text_primary'))
             .backgroundColor($r('app.color.background'))
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.closeDeleteDialog() })
-          Button('删除', { type: ButtonType.Normal, stateEffect: true })
+          Button(this.text($r('app.string.review_ui_delete')), { type: ButtonType.Normal, stateEffect: true })
             .layoutWeight(1)
             .height(44)
             .fontColor($r('sys.color.icon_on_primary'))
             .backgroundColor($r('app.color.danger'))
             .margin({ left: Constants.GAP_MEDIUM })
+            .enabled(!this.isSubmitting)
             .onClick(() => { this.deleteMails() })
         }
         .width('100%')
@@ -362,7 +374,7 @@ export struct GlobalMailPage {
       this.removeMissingSelections()
     } catch (err) {
       if (this.requestGate.isCurrent(ticket)) {
-        this.showToast((err as Error).message || '加载邮件数据失败')
+        this.showToast((err as Error).message || this.text($r('app.string.review_ui_could_not_load_mail')))
       }
     } finally {
       if (this.requestGate.isCurrent(ticket)) {
@@ -465,14 +477,22 @@ export struct GlobalMailPage {
   }
 
   private async deleteMails(): Promise<void> {
-    const result: AdminResult = await AdminService.deleteMails(this.deleteMailIds)
-    if (!result.success) {
-      this.showToast(result.message)
-      return
+    if (this.isSubmitting) { return }
+    const mutationScope: RequestScope = AdminRequestScope.capture()
+    this.isSubmitting = true
+    try {
+      const result: AdminResult = await AdminService.deleteMails(this.deleteMailIds)
+      if (!AdminRequestScope.isCurrent(mutationScope)) { return }
+      if (!result.success) {
+        this.showToast(result.message)
+        return
+      }
+      this.closeDeleteDialog()
+      await this.refreshMails()
+      this.showToast(this.text($r('app.string.review_ui_mail_deleted')))
+    } finally {
+      this.isSubmitting = false
     }
-    this.closeDeleteDialog()
-    await this.refreshMails()
-    this.showToast('邮件已删除')
   }
 
   private removeMissingSelections(): void {

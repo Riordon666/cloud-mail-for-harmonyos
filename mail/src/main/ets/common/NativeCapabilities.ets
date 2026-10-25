@@ -34,7 +34,7 @@ export class NativeCapabilities {
     const value: NativeCapabilityInfo = new NativeCapabilityInfo()
     let ttl: number = 60000
     try {
-      const response: ApiResponse = await HttpClient.get('/native/capabilities')
+      const response: ApiResponse = await HttpClient.getOptional('/native/capabilities')
       const remote: NativeCapabilityInfo | null = response.data as NativeCapabilityInfo | null
       if (remote !== null) {
         value.summaryDetail = remote.summaryDetail === true

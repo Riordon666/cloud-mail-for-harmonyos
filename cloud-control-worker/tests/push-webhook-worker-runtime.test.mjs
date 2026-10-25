@@ -121,6 +121,40 @@ test('webhook key is random 32 bytes, stored only as unique hash, and disclosed 
     [{ action: 'PUSH_WEBHOOK_ROTATE', detail: '' }, { action: 'PUSH_WEBHOOK_ROTATE', detail: '' }])
 })
 
+test('webhook health retains first pending time across bursts and reports aggregate backlog without credentials', async t => {
+  const f = await fixture(t)
+  const config = await f.rotate()
+  await f.send(config.secret)
+  const first = (await (await f.admin('GET')).json()).data
+  assert.ok(first.waitingSince > 0)
+  await f.send(config.secret)
+  const next = (await (await f.admin('GET')).json()).data
+  assert.equal(next.waitingSince, first.waitingSince)
+  assert.equal(next.authorizationRequired, 0); assert.equal(next.pendingSources, 0)
+  assert.equal('secret' in next, false)
+  assert.equal(JSON.stringify(next).includes(config.secret), false)
+  const now = Date.now()
+  await f.query("INSERT INTO instance_binding(binding_id,platform_user_id,instance_id,local_user_key,local_email) VALUES(1,1,'one','17','fixture@webhook.test')")
+  const profile = randomUUID(), device = randomUUID()
+  await f.query(`INSERT INTO push_device(app_profile_id,device_id,platform_user_id,binding_id,local_user_key,local_email,
+    push_token,token_hash,revoke_hash,status,created_at,updated_at,expires_at)
+    VALUES(?,?,1,1,'17','fixture@webhook.test','synthetic-token','synthetic-hash','synthetic-revoke','ACTIVE',?,?,?)`,
+    profile, device, now, now, now + 86400000)
+  await f.query(`INSERT INTO push_poll_source(app_profile_id,binding_id,instance_id,platform_user_id,device_id,
+    local_user_key,local_email,base_url,encrypted_token,token_hash,source_version,cursor_email_id,status,
+    expires_at,next_poll_at,created_at,updated_at,last_success_at)
+    VALUES(?,1,'one',1,?,'17','fixture@webhook.test','https://one.webhook.test/api','ciphertext','hash','version','0','ACTIVE',?,?,?,?,?)`,
+    profile, device, now + 86400000, now + 60000, now, now, now)
+  let data = (await (await f.admin('GET')).json()).data
+  assert.equal(data.pendingSources, 1); assert.equal(data.lastSuccessAt, now)
+  await f.query('DELETE FROM push_webhook_wake')
+  data = (await (await f.admin('GET')).json()).data
+  assert.equal(data.pendingSources, 0); assert.equal(data.lastSuccessAt, now); assert.equal(data.waitingSince, 0)
+  await f.query("UPDATE push_poll_source SET status='AUTH_REQUIRED',encrypted_token='',token_hash=''")
+  data = (await (await f.admin('GET')).json()).data
+  assert.equal(data.authorizationRequired, 1); assert.equal(data.pendingSources, 0); assert.equal(data.nextRetryAt, 0)
+})
+
 test('fixed webhook URL identifies the instance by raw key and optional path cannot cross instances', async t => {
   const f = await fixture(t)
   const one = await f.rotate()

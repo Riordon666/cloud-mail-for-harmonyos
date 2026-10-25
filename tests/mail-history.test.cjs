@@ -6,7 +6,8 @@ const vm = require('node:vm');
 const ts = require('../cloud-control-worker/node_modules/typescript');
 
 function harness() {
-  const state = { instance: 'first', api: 'https://first.example/api', email: 'a@first.example', revision: 1 };
+  const state = { instance: 'first', api: 'https://first.example/api', email: 'a@first.example', revision: 1, mailRevision: 0 };
+  const changes = [];
   const calls = [];
   const responses = [];
   const fetch = async (kind, cursor) => {
@@ -19,7 +20,8 @@ function harness() {
     './MailService': { MailService: {
       loadInboxPage: cursor => fetch('inbox', cursor),
       loadSentPage: cursor => fetch('sent', cursor),
-      loadStarredPage: cursor => fetch('starred', cursor)
+      loadStarredPage: cursor => fetch('starred', cursor),
+      changesSince: revision => changes.filter(change => change.revision > revision)
     } },
     './SessionService': { SessionService: {
       getActiveInstanceId: () => state.instance,
@@ -32,15 +34,15 @@ function harness() {
   vm.runInNewContext(compiled.outputText, {
     exports,
     require: name => modules[name],
-    AppStorage: { get: name => name === 'authEmail' ? state.email : state.revision }
+    AppStorage: { get: name => name === 'authEmail' ? state.email : name === 'mailRevision' ? state.mailRevision : state.revision }
   });
   const loader = new exports.MailHistoryLoader(exports.MailHistoryKind.Inbox);
   loader.reset();
-  return { loader, calls, responses, state, types: exports };
+  return { loader, calls, responses, state, changes, types: exports };
 }
 
 function page(ids, more = true, total = -1) {
-  return { items: ids.map(id => ({ id })), nextCursor: ids.at(-1) || 0, hasMore: more, total };
+  return { items: ids.map(id => ({ id, unread: true, starred: false, copy() { return {...this}; } })), nextCursor: ids.at(-1) || 0, hasMore: more, total };
 }
 
 function deferred() {
@@ -196,4 +198,93 @@ test('refresh cannot restore stale items from a concurrent local star/delete cal
   pending.resolve(page([10], false));
   await loading;
   assert.deepEqual(Array.from(h.loader.items, item => item.id), [10]);
+});
+
+test('read/star/delete deltas keep the loaded window and next-page cursor', async () => {
+  const h = harness(); h.responses.push(page(Array.from({length:200},(_,i)=>300-i)));
+  await h.loader.loadNext();
+  h.changes.push({revision:1,scope:h.types.MailHistoryLoader.sessionKey(),kind:'read',emailId:150});
+  h.state.mailRevision=1;
+  assert.equal(h.loader.applyChangesAfter(0),false); assert.equal(h.loader.items.length,200);
+  assert.equal(h.loader.items.find(x=>x.id===150).unread,false);
+  h.changes.push({revision:2,scope:h.types.MailHistoryLoader.sessionKey(),kind:'delete',emailId:150});
+  h.state.mailRevision=2; h.loader.applyChangesAfter(1);
+  assert.equal(h.loader.items.length,199);
+  h.responses.push(page([100,99],false));await h.loader.loadNext();
+  assert.equal(h.calls.at(-1).cursor,101);
+});
+
+test('head refresh adds new messages without discarding loaded history or cursor', async () => {
+  const h=harness();h.responses.push(page([100,99]),page([98,97]));
+  await h.loader.loadNext();await h.loader.loadNext();
+  h.responses.push(page([102,101,100]));await h.loader.refreshHead();
+  assert.deepEqual(Array.from(h.loader.items,x=>x.id),[102,101,100,99,98,97]);
+  h.responses.push(page([96],false));await h.loader.loadNext();assert.equal(h.calls.at(-1).cursor,97);
+});
+
+test('in-flight old server data is patched by the newer local read/delete delta', async () => {
+  const h=harness(),pending=deferred();h.responses.push(pending.promise);const loading=h.loader.loadNext();
+  h.changes.push({revision:1,scope:h.types.MailHistoryLoader.sessionKey(),kind:'delete',emailId:100});
+  h.state.mailRevision=1;pending.resolve(page([100,99]));await loading;
+  assert.deepEqual(Array.from(h.loader.items,x=>x.id),[99]);
+});
+
+test('untyped revision or missed journal entries request a bounded head refresh', () => {
+  const h=harness();h.state.mailRevision=2;assert.equal(h.loader.applyChangesAfter(0),true);
+});
+
+test('a head refresh removes remotely deleted head items but preserves older loaded pages',async()=>{
+  const h=harness();h.responses.push(page([100,99,98]),page([97,96]));await h.loader.loadNext();await h.loader.loadNext();
+  h.responses.push(page([100,98]));await h.loader.refreshHead();
+  assert.deepEqual(Array.from(h.loader.items,x=>x.id),[100,98,97,96]);
+});
+
+test('a non-overlapping refreshed head reopens a completed cursor and fills the new-message gap', async () => {
+  const h = harness(); h.responses.push(page([100, 99, 98], false)); await h.loader.loadNext();
+  h.responses.push(page([200, 199, 198])); await h.loader.refreshHead();
+  assert.deepEqual(Array.from(h.loader.items, item => item.id), [200, 199, 198, 100, 99, 98]);
+  assert.equal(h.loader.hasMore, true);
+  h.responses.push(page([197, 196, 195]), page([100, 99, 98], false));
+  await h.loader.loadNext(); await h.loader.loadNext();
+  assert.deepEqual(h.calls.map(call => call.cursor), [0, 0, 198, 195]);
+  assert.deepEqual(Array.from(h.loader.items, item => item.id), [200, 199, 198, 197, 196, 195, 100, 99, 98]);
+  assert.equal(h.loader.hasMore, false); assert.equal(h.loader.stalled, false);
+});
+
+test('adding an old star rescans beyond an overlapping first page and a formerly complete history', async () => {
+  const h = harness(), loader = new h.types.MailHistoryLoader(h.types.MailHistoryKind.Starred); loader.reset();
+  h.responses.push(page([300, 200]), page([100], false)); await loader.loadNext(); await loader.loadNext();
+  h.state.mailRevision = 1;
+  h.changes.push({ revision: 1, scope: h.types.MailHistoryLoader.sessionKey(), kind: 'star', emailId: 150, value: true });
+  assert.equal(loader.applyChangesAfter(0), true);
+  h.responses.push(page([300, 200])); await loader.refreshHead();
+  assert.equal(loader.hasMore, true);
+  h.responses.push(page([150, 100], false)); await loader.loadNext();
+  assert.equal(h.calls.at(-1).cursor, 200);
+  assert.deepEqual(Array.from(loader.items, item => item.id), [300, 200, 150, 100]);
+  assert.equal(loader.hasMore, false);
+});
+
+test('reconciliation traverses fully cached pages to find a newly starred older message', async () => {
+  const h = harness(), loader = new h.types.MailHistoryLoader(h.types.MailHistoryKind.Starred); loader.reset();
+  h.responses.push(page([300, 200]), page([150, 100], false)); await loader.loadNext(); await loader.loadNext();
+  h.state.mailRevision = 1;
+  h.changes.push({ revision: 1, scope: h.types.MailHistoryLoader.sessionKey(), kind: 'star', emailId: 50, value: true });
+  loader.applyChangesAfter(0);
+  h.responses.push(page([300, 200]), page([150, 100]), page([50], false));
+  await loader.refreshHead(); await loader.loadNext();
+  assert.equal(loader.hasMore, true); assert.equal(loader.stalled, false);
+  await loader.loadNext();
+  assert.deepEqual(Array.from(loader.items, item => item.id), [300, 200, 150, 100, 50]);
+});
+
+test('reconciled cached slices remove remotely deleted rows while retaining unverified older rows', async () => {
+  const h = harness(); h.responses.push(page([100, 99, 98]), page([97, 96], false));
+  await h.loader.loadNext(); await h.loader.loadNext();
+  h.responses.push(page([200, 199])); await h.loader.refreshHead();
+  h.responses.push(page([100, 98])); await h.loader.loadNext();
+  assert.deepEqual(Array.from(h.loader.items, item => item.id), [200, 199, 100, 98, 97, 96]);
+  h.responses.push(page([96], false)); await h.loader.loadNext();
+  assert.deepEqual(Array.from(h.loader.items, item => item.id), [200, 199, 100, 98, 96]);
+  assert.equal(h.loader.stalled, false);
 });

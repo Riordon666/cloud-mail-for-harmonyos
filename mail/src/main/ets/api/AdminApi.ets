@@ -131,10 +131,9 @@ export class AdminApi {
     return HttpClient.get('/role/tree')
   }
 
-  static async registrationCodes(page: number, size: number): Promise<ApiResponse> {
+  static async registrationCodes(code: string = ''): Promise<ApiResponse> {
     const path: string = HttpClient.appendQuery('/regKey/list', [
-      new QueryParameter('num', page.toString()),
-      new QueryParameter('size', size.toString())
+      new QueryParameter('code', code.trim())
     ])
     return HttpClient.get(path)
   }

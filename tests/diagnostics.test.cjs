@@ -11,13 +11,15 @@ function compile(source) {
   } }).outputText
 }
 
-function runtime(handler = async () => ({ responseCode: 200, header: {}, result: '{"code":200}' })) {
+function runtime(handler = async () => ({ responseCode: 200, header: {}, result: '{"code":200}' }), api26 = false) {
   const modules = new Map()
   const calls = []
   let destroyed = 0
   const mocks = {
+    '@kit.BasicServicesKit': { deviceInfo: { apiAvailable: () => api26 } },
     '@kit.NetworkKit': { http: {
       RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' }, HttpDataType: { STRING: 'string' },
+      HttpProtocol: { HTTP1_1: 0 },
       createHttp: () => ({ request: async (url, options) => { calls.push([url, options]); return handler() },
         destroy: () => { destroyed++ } })
     } },
@@ -116,6 +118,97 @@ test('both HTTP transports preserve SDK code, resource cleanup and retry semanti
   }
 })
 
+test('API 26 reconnects timed-out reads once without replaying writes or weakening security', async () => {
+  for (const external of [false, true]) {
+    let attempts = 0
+    const r = runtime(async () => {
+      if (++attempts === 1) throw { code: 2300028 }
+      return { responseCode: 200, header: {}, result: '{"code":200}' }
+    }, true)
+    if (external) await r.load('ExternalHttpClient').ExternalHttpClient.get('https://private.test', '/api/list', 'private-token')
+    else await r.load('HttpClient').HttpClient.get('/email/list')
+    assert.equal(r.calls.length, 2)
+    assert.equal(r.calls[0][1].reuseConnections, true)
+    assert.equal(r.calls[0][1].inactivityMs, 30000)
+    assert.equal(r.calls[1][1].reuseConnections, false)
+    assert.equal(r.calls[1][1].usingProtocol, 0)
+    assert.equal(r.calls[0][1].header.Authorization, r.calls[1][1].header.Authorization)
+    const store = r.load('DiagnosticStore').DiagnosticStore
+    assert.equal(store.count(), 1, 'keep the original failure, even if retry recovered')
+    assert.equal(store.snapshot()[0].attempt, 1)
+    assert.ok(store.snapshot()[0].elapsedMs >= 0)
+    assert.match(store.report(), /Outcome: recovered after retry/)
+    for (const [,options] of r.calls) {
+      assert.equal(options.usingProxy, undefined)
+      assert.equal(options.remoteValidation, undefined)
+      assert.equal(options.dnsOverHttps, undefined)
+      assert.equal(options.addressFamily, undefined)
+    }
+  }
+  for (const method of ['post', 'put', 'delete']) {
+    const r = runtime(async () => { throw { code: 2300028 } }, true)
+    const client = r.load('ExternalHttpClient').ExternalHttpClient
+    await assert.rejects(client[method]('https://private.test', '/operation', '{}'))
+    assert.equal(r.calls.length, 1, 'mutations must not be replayed')
+  }
+})
+
+test('failed retries are linked to their original error without claiming recovery', async () => {
+  for (const external of [false, true]) {
+    const r = runtime(async () => { throw { code: 2300028 } }, true)
+    const call = external ? r.load('ExternalHttpClient').ExternalHttpClient.get('https://private.test', '/api/list') :
+      r.load('HttpClient').HttpClient.get('/email/list')
+    await assert.rejects(call)
+    const entries = r.load('DiagnosticStore').DiagnosticStore.snapshot()
+    assert.equal(entries.length, 2)
+    assert.equal(entries[0].attempt, 2)
+    assert.equal(entries[1].attempt, 1)
+    assert.equal(entries[1].retryOutcome, 'retry failed')
+    assert.ok(entries.every(entry => entry.elapsedMs >= 0))
+    assert.doesNotMatch(r.load('DiagnosticStore').DiagnosticStore.report(), /recovered after retry/)
+  }
+})
+
+test('retry state remains snapshot-isolated and does not mark a different request recovered', () => {
+  const { DiagnosticStore: store, DiagnosticStage: stage, DiagnosticRetryOutcome: outcome } = runtime().load('DiagnosticStore')
+  const first = store.record(stage.API, -1)
+  store.request(first, 'mail', 'GET', '/api/email/list?token=private', 0, 2300028, 10001.2, 1)
+  const second = store.record(stage.API, -1)
+  store.request(second, 'mail', 'GET', '/api/email/list', 0, 2300028, NaN, Infinity)
+  store.retryResult(first, outcome.PENDING)
+  const snapshot = store.snapshot()
+  store.retryResult(first, outcome.RECOVERED)
+  assert.equal(snapshot[1].retryOutcome, outcome.PENDING)
+  assert.equal(store.snapshot()[1].retryOutcome, outcome.RECOVERED)
+  assert.equal(store.snapshot()[0].retryOutcome, outcome.NONE)
+  assert.equal(snapshot[1].elapsedMs, 10001)
+  assert.equal(snapshot[0].elapsedMs, -1)
+  assert.equal(snapshot[0].attempt, 0)
+  assert.doesNotMatch(store.report(snapshot), /recovered|token|private|NaN|Infinity/)
+})
+
+test('request body uses API 26 body with a legacy fallback and no GET payload', async () => {
+  for (const api26 of [false, true]) {
+    const r = runtime(undefined, api26)
+    await r.load('HttpClient').HttpClient.post('/test', '{"value":1}')
+    const options = r.calls[0][1]
+    assert.equal(api26 ? options.body : options.extraData, '{"value":1}')
+    assert.equal(api26 ? options.extraData : options.body, undefined)
+    await r.load('HttpClient').HttpClient.get('/test')
+    assert.equal(r.calls[1][1].body, undefined)
+    assert.equal(r.calls[1][1].extraData, undefined)
+  }
+})
+
+test('diagnostics scope describes local time instead of claiming all displayed times are UTC', () => {
+  for (const locale of ['base', 'en_US']) {
+    const values = JSON.parse(fs.readFileSync(path.join(root, '../resources', locale, 'element/string.json'), 'utf8')).string
+    const scope = values.find(item => item.name === 'diagnostics_scope').value
+    assert.doesNotMatch(scope, /时间为 UTC|UTC timestamps/)
+    assert.match(scope, /本地时区|local timezone/)
+  }
+})
+
 test('HTTP and business failure codes remain distinct in external diagnostics', async () => {
   const r = runtime(async () => ({ responseCode: 403, header: {},
     result: '{"code":91001,"message":"private mailbox content"}' }))
@@ -150,9 +243,13 @@ test('Huawei toast and report contain real code; cancellation is silent, update 
 
 test('diagnostics entry points, route and bilingual resources are wired; no automatic upload or persistence', () => {
   const pages = JSON.parse(fs.readFileSync(path.join(root, '../resources/base/profile/main_pages.json'), 'utf8'))
-  assert.ok(pages.src.includes('pages/DiagnosticsPage'))
+  assert.deepEqual(pages.src, ['pages/Index'])
+  const index = fs.readFileSync(path.join(root, 'pages/Index.ets'), 'utf8')
+  assert.match(index, /name === 'DiagnosticsPage'[\s\S]+DiagnosticsPage\(\)/)
   for (const name of ['AuthPage', 'SettingsPage']) {
-    assert.match(fs.readFileSync(path.join(root, 'pages', name + '.ets'), 'utf8'), /pushUrl\(\{ url: 'pages\/DiagnosticsPage' \}\)/)
+    const source = fs.readFileSync(path.join(root, 'pages', name + '.ets'), 'utf8')
+    assert.match(source, /stack.pushPathByName\('DiagnosticsPage', undefined\)/)
+    assert.doesNotMatch(source, /getRouter\(\)/)
   }
   const ui = fs.readFileSync(path.join(root, 'pages/DiagnosticsPage.ets'), 'utf8')
   const sections = fs.readFileSync(path.join(root, 'components/DiagnosticSections.ets'), 'utf8')
@@ -271,10 +368,10 @@ test('structured error snapshots cannot mutate stored records or include later r
 test('diagnostics use native navigation, top-aligned sections and one primary copy action', () => {
   const ui = fs.readFileSync(path.join(root, 'pages/DiagnosticsPage.ets'), 'utf8')
   const sections = fs.readFileSync(path.join(root, 'components/DiagnosticSections.ets'), 'utf8')
-  assert.match(ui, /HdsNavigation\(\)/)
-  assert.match(ui, /titleMode\(HdsNavigationTitleMode.MINI\)/)
+  assert.match(ui, /HdsNavDestination\(\)/)
+  assert.match(ui, /titleMode\(HdsNavDestinationTitleMode.MINI\)/)
   assert.match(ui, /sys.symbol.chevron_backward/)
-  assert.match(ui, /getRouter\(\).back\(\)/)
+  assert.doesNotMatch(ui, /getRouter\(\)|onBackPressed|@Entry/, 'use the destination native default back handling')
   assert.match(ui, /align\(Alignment.TopStart\)/)
   assert.match(ui, /Scroll\(this.scroller\)/)
   assert.match(ui, /bindToScrollable\(\[this.scroller\]\)/)

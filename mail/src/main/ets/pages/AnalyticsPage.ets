@@ -4,18 +4,48 @@ import { LengthMetrics } from '@kit.ArkUI'
 import { ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit'
 import { AdminAnalytics, AdminService, AdminStats, TrendItem } from '../common/AdminService'
 import { EmptyState } from '../components/EmptyState'
+import { i18n } from '@kit.LocalizationKit'
+import { AdminRequestGate, AdminRequestTicket } from '../common/AdminRequestScope'
+import { DateTimeUtils } from '../common/DateTimeUtils'
 
 @Component
 export struct AnalyticsPage {
+  private text(resource: Resource): string {
+    try { return this.getUIContext().getHostContext()?.resourceManager.getStringSync(resource.id) ?? '' }
+    catch (err) { return '' }
+  }
+
   private scroller: Scroller = new Scroller()
   @StorageLink('authRole') authRole: string = 'user'
   @StorageLink('adminUserRevision') @Watch('onDataChanged') userRevision: number = 0
   @StorageLink('adminMailRevision') @Watch('onDataChanged') mailRevision: number = 0
+  @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
   @State stats: AdminStats = new AdminStats(0, 0, 0, '0 B')
   @State trendItems: TrendItem[] = []
+  @State isLoading: boolean = false
+  @State hasData: boolean = false
+  @State loadFailed: boolean = false
+  @State updatedAt: string = ''
+  @State timeZone: string = ''
+  private visible: boolean = false
+  private requestGate: AdminRequestGate = new AdminRequestGate()
 
   aboutToAppear(): void {
+    this.visible = true
     AdminService.initialize()
+    this.refreshData()
+  }
+
+  aboutToDisappear(): void {
+    this.visible = false
+    this.requestGate.cancel()
+  }
+
+  private onSessionChanged(): void {
+    this.requestGate.cancel()
+    this.hasData = false
+    this.updatedAt = ''
+    this.trendItems = []
     this.refreshData()
   }
 
@@ -26,48 +56,64 @@ export struct AnalyticsPage {
   build() {
     HdsNavDestination() {
       if (this.authRole !== 'admin') {
-        EmptyState({ icon: $r('sys.symbol.externaldrive'), message: '仅管理员可访问数据分析' })
+        EmptyState({ icon: $r('sys.symbol.externaldrive'), message: this.text($r('app.string.review_ui_only_administrators_can_view_analytics')) })
       } else {
         Scroll(this.scroller) {
           Column({ space: Constants.GAP_MEDIUM }) {
-            Text('数据分析')
+            Text(this.text($r('app.string.review_ui_analytics')))
               .fontSize(Constants.FONT_SIZE_TITLE)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.text_primary'))
               .width('100%')
-            Text('统计数据来自邮件服务端，并按当前时区汇总。')
+            Text($r('app.string.review_analytics_zone', this.timeZone))
               .fontSize(Constants.FONT_SIZE_COMMON)
               .fontColor($r('app.color.text_secondary'))
               .width('100%')
 
+            if (this.isLoading) {
+              Text($r('app.string.admin_loading')).fontColor($r('app.color.text_secondary'))
+            }
+            if (this.loadFailed) {
+              Text(this.hasData ? $r('app.string.review_analytics_stale') : $r('app.string.review_analytics_failed'))
+                .fontColor($r('app.color.danger'))
+                .width('100%')
+            }
+            Button($r('app.string.review_refresh'))
+              .enabled(!this.isLoading)
+              .onClick(() => { this.refreshData() })
+            if (this.hasData) {
+            Text($r('app.string.review_updated_at', DateTimeUtils.formatDiagnosticTime(this.updatedAt)))
+              .fontSize(Constants.FONT_SIZE_SMALL)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
             Row({ space: Constants.GAP_SMALL }) {
-              this.StatCard('总用户数', this.stats.totalUsers.toString(), $r('sys.symbol.person'))
-              this.StatCard('总邮件数', this.stats.totalEmails.toString(), $r('sys.symbol.envelope'))
+              this.StatCard(this.text($r('app.string.review_ui_total_users')), this.stats.totalUsers.toString(), $r('sys.symbol.person'))
+              this.StatCard(this.text($r('app.string.review_ui_total_messages')), this.stats.totalEmails.toString(), $r('sys.symbol.envelope'))
             }
             .width('100%')
             Row({ space: Constants.GAP_SMALL }) {
-              this.StatCard('今日发送', this.stats.activeToday.toString(), $r('sys.symbol.paperplane'))
-              this.StatCard('存储占用', this.stats.storageUsed, $r('sys.symbol.externaldrive'))
+              this.StatCard(this.text($r('app.string.review_ui_sent_today')), this.stats.activeToday.toString(), $r('sys.symbol.paperplane'))
+              this.StatCard(this.text($r('app.string.review_ui_storage_used')), this.text($r('app.string.review_not_provided')), $r('sys.symbol.externaldrive'))
             }
             .width('100%')
 
             Column({ space: Constants.GAP_SMALL }) {
-              Text('近 7 天趋势')
+              Text(this.text($r('app.string.review_ui_last_7_days')))
                 .fontSize(Constants.FONT_SIZE_SUBTITLE)
                 .fontWeight(FontWeight.Bold)
                 .fontColor($r('app.color.text_primary'))
                 .width('100%')
               Row() {
-                Text('日期')
+                Text(this.text($r('app.string.review_ui_date')))
                   .layoutWeight(1)
                   .fontSize(Constants.FONT_SIZE_SMALL)
                   .fontColor($r('app.color.text_tertiary'))
-                Text('用户')
+                Text(this.text($r('app.string.review_ui_users')))
                   .width(72)
                   .fontSize(Constants.FONT_SIZE_SMALL)
                   .fontColor($r('app.color.text_tertiary'))
                   .textAlign(TextAlign.End)
-                Text('邮件')
+                Text(this.text($r('app.string.review_ui_mail')))
                   .width(72)
                   .fontSize(Constants.FONT_SIZE_SMALL)
                   .fontColor($r('app.color.text_tertiary'))
@@ -84,6 +130,7 @@ export struct AnalyticsPage {
             .backgroundColor($r('app.color.card'))
             .borderRadius(Constants.RADIUS_CARD)
             .shadow(Constants.SHADOW_CARD)
+            }
             Blank().height(24)
           }
           .width('100%')
@@ -96,15 +143,15 @@ export struct AnalyticsPage {
       }
     }
     .titleBar({
-      content: { title: { mainTitle: '数据分析' } },
+      content: { title: { mainTitle: this.text($r('app.string.review_ui_analytics')) } },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: true,
       style: {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -177,12 +224,22 @@ export struct AnalyticsPage {
   }
 
   private async refreshData(): Promise<void> {
+    if (!this.visible || this.authRole !== 'admin') { return }
+    const ticket: AdminRequestTicket = this.requestGate.start()
+    this.isLoading = true
+    this.loadFailed = false
     try {
-      const analytics: AdminAnalytics = await AdminService.getAnalytics()
+      this.timeZone = i18n.getTimeZone().getID()
+      const analytics: AdminAnalytics = await AdminService.getAnalytics(this.timeZone)
+      if (!this.requestGate.isCurrent(ticket)) { return }
       this.stats = analytics.stats
       this.trendItems = analytics.trend
+      this.hasData = true
+      this.updatedAt = new Date().toISOString()
     } catch (err) {
-      console.error('load analytics failed')
+      if (this.requestGate.isCurrent(ticket)) { this.loadFailed = true }
+    } finally {
+      if (this.requestGate.isCurrent(ticket)) { this.isLoading = false }
     }
   }
 }

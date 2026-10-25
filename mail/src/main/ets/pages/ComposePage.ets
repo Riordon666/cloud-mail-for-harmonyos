@@ -4,7 +4,10 @@ import { DraftOwner, DraftService, MailDraft } from '../common/DraftService'
 import { DraftAttachment, DraftAttachmentStore } from '../common/DraftAttachmentStore'
 import { MailAttachment } from '../common/MailModels'
 import { MailService } from '../common/MailService'
-import { LengthMetrics, PromptAction } from '@kit.ArkUI'
+import { MailBodyInputModifier, NextSectionFocusModifier } from '../common/Api26UiModifiers'
+import { MailPaneLayout } from '../common/MailPaneLayout'
+import { ContainerReader, LengthMetrics, PromptAction, Size } from '@kit.ArkUI'
+import { deviceInfo } from '@kit.BasicServicesKit'
 import { picker } from '@kit.CoreFileKit'
 import { HdsNavDestination, HdsNavDestinationAttribute, HdsNavDestinationTitleMode, ScrollEffectType, hdsMaterial } from "@kit.UIDesignKit"
 
@@ -50,6 +53,7 @@ export struct ComposePageContent {
   @State saveStatus: ResourceStr = $r('app.string.draft_status_new')
   @State ownerChanged: boolean = false
   @State uncertainSend: boolean = false
+  @State paneSize: Size = { width: 0, height: 0 }
   @StorageLink('sessionRevision') @Watch('onSessionChanged') sessionRevision: number = 0
   private owner: DraftOwner = new DraftOwner()
   private senderAccountId: number = 0
@@ -135,133 +139,14 @@ export struct ComposePageContent {
 
   build() {
     HdsNavDestination() {
-      Scroll(this.scroller) {
-        Column() {
-          Text(this.saveStatus)
-            .fontSize(Constants.FONT_SIZE_SMALL)
-            .fontColor($r('app.color.text_secondary'))
-            .width('100%')
-            .padding({ top: 8, bottom: 4 })
-          Text($r('app.string.draft_sender_identity', this.owner.email))
-            .fontSize(Constants.FONT_SIZE_SMALL)
-            .fontColor($r('app.color.text_secondary'))
-            .width('100%')
-          Row() {
-            Text("收件人").fontSize(14).fontWeight(FontWeight.Medium).fontColor($r("app.color.text_secondary")).width(56)
-            TextInput({ placeholder: "输入邮箱地址", text: this.toEmail })
-              .placeholderColor($r("app.color.text_tertiary")).fontColor($r("app.color.text_primary"))
-              .backgroundColor(Color.Transparent).layoutWeight(1).height(44)
-              .enabled(!this.sending && !this.ownerChanged && !this.completed)
-              .onChange((v: string) => { this.toEmail = v; this.scheduleSave() })
-          }
-          .width("100%").padding({ top: 12, bottom: 12 })
-
-          Divider().strokeWidth(0.5).color($r("app.color.divider"))
-
-          Text($r('app.string.draft_cc_unsupported'))
-            .fontSize(Constants.FONT_SIZE_SMALL)
-            .fontColor($r('app.color.text_tertiary'))
-            .padding({ top: 8, bottom: 8 })
-          if (this.ccEmail !== '' || this.bccEmail !== '') {
-            Column({ space: 6 }) {
-              Text($r('app.string.draft_legacy_cc', this.ccEmail, this.bccEmail))
-                .fontSize(Constants.FONT_SIZE_SMALL)
-                .fontColor($r('app.color.text_secondary'))
-              Button($r('app.string.draft_clear_unsupported'))
-                .enabled(!this.sending && !this.ownerChanged && !this.completed)
-                .onClick(() => { this.ccEmail = ''; this.bccEmail = ''; this.scheduleSave() })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-          }
-
-          Row() {
-            Text("主题").fontSize(14).fontWeight(FontWeight.Medium).fontColor($r("app.color.text_secondary")).width(56)
-            TextInput({ placeholder: "邮件主题", text: this.subject })
-              .placeholderColor($r("app.color.text_tertiary")).fontColor($r("app.color.text_primary"))
-              .backgroundColor(Color.Transparent).layoutWeight(1).height(44)
-              .enabled(!this.sending && !this.ownerChanged && !this.completed)
-              .onChange((v: string) => { this.subject = v; this.scheduleSave() })
-          }
-          .width("100%").padding({ top: 12, bottom: 12 })
-
-          Divider().strokeWidth(0.5).color($r("app.color.divider"))
-
-          TextArea({ placeholder: "写点什么...", text: this.content })
-            .placeholderColor($r("app.color.text_tertiary")).fontColor($r("app.color.text_primary"))
-            .backgroundColor(Color.Transparent).padding(Constants.PADDING_EDGE).height(300)
-            .enabled(!this.sending && !this.ownerChanged && !this.completed)
-            .onChange((v: string) => { this.content = v; this.scheduleSave() })
-
-          Row() {
-            Button('添加附件', { type: ButtonType.Normal, stateEffect: true })
-              .height(36)
-              .fontSize(Constants.FONT_SIZE_SMALL)
-              .fontColor($r('app.color.primary'))
-              .backgroundColor($r('app.color.primary_light'))
-              .enabled(!this.sending && !this.choosingAttachments && !this.ownerChanged && !this.completed)
-              .onClick(() => { this.chooseAttachments() })
-            Text(this.attachments.length === 0 ? '最多 10 个附件' : '已添加 ' + this.attachments.length.toString() + ' 个附件')
-              .fontSize(Constants.FONT_SIZE_SMALL)
-              .fontColor($r('app.color.text_secondary'))
-              .margin({ left: Constants.GAP_SMALL })
-          }
-          .width('100%')
-          .padding({ top: 8, bottom: 4 })
-
-          ForEach(this.attachments, (item: DraftAttachment, index: number) => {
-            Row() {
-              SymbolGlyph($r('sys.symbol.doc'))
-                .fontSize(Constants.SIZE_ICON_SMALL)
-                .fontColor([$r('app.color.primary')])
-              Text(item.filename)
-                .fontSize(Constants.FONT_SIZE_SMALL)
-                .fontColor($r('app.color.text_primary'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-                .margin({ left: Constants.GAP_SMALL })
-              Button({ type: ButtonType.Circle, stateEffect: true }) {
-                SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(Constants.SIZE_ICON_SMALL)
-                  .fontColor([$r('app.color.text_secondary')])
-              }
-              .width(28)
-              .height(28)
-              .backgroundColor(Color.Transparent)
-              .enabled(!this.sending && !this.choosingAttachments && !this.ownerChanged && !this.completed)
-              .onClick(() => { this.removeAttachment(index) })
-            }
-            .width('100%')
-            .padding({ top: 6, bottom: 6, left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
-            .backgroundColor($r('app.color.card'))
-            .borderRadius(Constants.RADIUS_SMALL)
-            .margin({ top: 2, bottom: 2 })
-          }, (item: DraftAttachment): string => item.storageName)
-
-          Row() {
-            SymbolGlyph($r("sys.symbol.paperplane_fill"))
-              .fontSize(20).fontColor([$r("sys.color.icon_on_primary")])
-            Text(this.sending ? $r('app.string.draft_sending') : $r('app.string.draft_send'))
-              .fontSize(13).fontColor($r("sys.color.icon_on_primary")).margin({ left: 4 })
-          }
-          .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 10, bottom: 10 })
-          .backgroundColor($r("app.color.primary")).borderRadius(22)
-          .enabled(!this.sending && !this.choosingAttachments && !this.ownerChanged && !this.completed)
-          .opacity(this.sending || this.choosingAttachments || this.ownerChanged || this.completed ? 0.5 : 1)
-          .onClick(() => { this.requestSend() })
-          .justifyContent(FlexAlign.Center).width("100%")
-          .padding({ top: 12, bottom: 16 })
-
-          Blank().height(20)
+      if (deviceInfo.apiAvailable('26.0.0')) {
+        ContainerReader({ size: this.paneSize!! }) {
+          this.composeBody()
         }
-        .width("100%")
-        .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
-        .alignItems(HorizontalAlign.Start)
+        .width('100%').height('100%')
+      } else {
+        this.composeBody()
       }
-      .width("100%").height("100%")
-      .padding({ bottom: this.getUIContext().px2vp(this.safeAreaBottomPx) })
-      .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).clip(false)
     }
     .titleBar({
       content: { title: { mainTitle: "写邮件" } },
@@ -271,8 +156,8 @@ export struct ComposePageContent {
         scrollEffectOpts: {
           enableScrollEffect: true,
           scrollEffectType: ScrollEffectType.GRADIENT_BLUR,
-          blurEffectiveStartOffset: LengthMetrics.vp(0),
-          blurEffectiveEndOffset: LengthMetrics.vp(20)
+          blurEffectiveStartOffset: LengthMetrics.resource($r('app.float.title_blur_start')),
+          blurEffectiveEndOffset: LengthMetrics.resource($r('app.float.title_blur_end'))
         },
         systemMaterialEffect: {
           materialType: hdsMaterial.MaterialType.ADAPTIVE,
@@ -312,6 +197,157 @@ export struct ComposePageContent {
     })
     .width("100%").height("100%")
     .backgroundColor($r("app.color.background"))
+  }
+
+  @Builder
+  private composeBody() {
+      Scroll(this.scroller) {
+        Column() {
+          Text(this.saveStatus)
+            .fontSize(Constants.FONT_SIZE_SMALL)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+            .padding({ top: 8, bottom: 4 })
+          Text($r('app.string.draft_sender_identity', this.owner.email))
+            .fontSize(Constants.FONT_SIZE_SMALL)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+          Row() {
+            Text("收件人").fontSize(14).fontWeight(FontWeight.Medium).fontColor($r("app.color.text_secondary")).width(56)
+            TextInput({ placeholder: "输入邮箱地址", text: this.toEmail })
+              .id('compose-recipient')
+              .accessibilityDescription($r('app.string.compose_recipient_label'))
+              .placeholderColor($r("app.color.text_tertiary")).fontColor($r("app.color.text_primary"))
+              .backgroundColor(Color.Transparent).layoutWeight(1).height(44)
+              .enabled(!this.sending && !this.ownerChanged && !this.completed)
+              .onChange((v: string) => { this.toEmail = v; this.scheduleSave() })
+          }
+          .width("100%").padding({ top: 12, bottom: 12 })
+
+          Divider().strokeWidth(0.5).color($r("app.color.divider"))
+
+          Text($r('app.string.draft_cc_unsupported'))
+            .fontSize(Constants.FONT_SIZE_SMALL)
+            .fontColor($r('app.color.text_tertiary'))
+            .padding({ top: 8, bottom: 8 })
+          if (this.ccEmail !== '' || this.bccEmail !== '') {
+            Column({ space: 6 }) {
+              Text($r('app.string.draft_legacy_cc', this.ccEmail, this.bccEmail))
+                .fontSize(Constants.FONT_SIZE_SMALL)
+                .fontColor($r('app.color.text_secondary'))
+              Button($r('app.string.draft_clear_unsupported'))
+                .enabled(!this.sending && !this.ownerChanged && !this.completed)
+                .onClick(() => { this.ccEmail = ''; this.bccEmail = ''; this.scheduleSave() })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+          }
+
+          Row() {
+            Text("主题").fontSize(14).fontWeight(FontWeight.Medium).fontColor($r("app.color.text_secondary")).width(56)
+            TextInput({ placeholder: "邮件主题", text: this.subject })
+              .id('compose-subject')
+              .accessibilityDescription($r('app.string.compose_subject_label'))
+              .attributeModifier(new NextSectionFocusModifier('compose-body', false))
+              .placeholderColor($r("app.color.text_tertiary")).fontColor($r("app.color.text_primary"))
+              .backgroundColor(Color.Transparent).layoutWeight(1).height(44)
+              .enabled(!this.sending && !this.ownerChanged && !this.completed)
+              .onChange((v: string) => { this.subject = v; this.scheduleSave() })
+          }
+          .width("100%").padding({ top: 12, bottom: 12 })
+
+          Divider().strokeWidth(0.5).color($r("app.color.divider"))
+
+          TextArea({ placeholder: "写点什么...", text: this.content })
+            .id('compose-body')
+            .accessibilityDescription($r('app.string.compose_body_label'))
+            .attributeModifier(new MailBodyInputModifier())
+            .placeholderColor($r("app.color.text_tertiary")).fontColor($r("app.color.text_primary"))
+            .backgroundColor(Color.Transparent).padding(Constants.PADDING_EDGE)
+            .height(MailPaneLayout.editorHeight(this.paneSize.height))
+            .enabled(!this.sending && !this.ownerChanged && !this.completed)
+            .onChange((v: string) => { this.content = v; this.scheduleSave() })
+
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+            Button($r('app.string.compose_add_attachment'), { type: ButtonType.Normal, stateEffect: true })
+              .constraintSize({ minHeight: 40 })
+              .fontSize(Constants.FONT_SIZE_SMALL)
+              .fontColor($r('app.color.primary'))
+              .backgroundColor($r('app.color.primary_light'))
+              .enabled(!this.sending && !this.choosingAttachments && !this.ownerChanged && !this.completed)
+              .onClick(() => { this.chooseAttachments() })
+            Text($r('app.string.mailfix_attachment_budget', this.attachments.length,
+              (DraftAttachmentStore.totalBytes(this.attachments) / (1024 * 1024)).toFixed(1)))
+              .fontSize(Constants.FONT_SIZE_SMALL)
+              .fontColor($r('app.color.text_secondary'))
+              .margin({ left: Constants.GAP_SMALL })
+          }
+          .id('compose-attachments')
+          .width('100%')
+          .padding({ top: 8, bottom: 4 })
+
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+            ForEach(this.attachments, (item: DraftAttachment, index: number) => {
+            Row() {
+              SymbolGlyph($r('sys.symbol.doc'))
+                .fontSize(Constants.SIZE_ICON_SMALL)
+                .fontColor([$r('app.color.primary')])
+              Text(item.filename)
+                .fontSize(Constants.FONT_SIZE_SMALL)
+                .fontColor($r('app.color.text_primary'))
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+                .margin({ left: Constants.GAP_SMALL })
+              Button({ type: ButtonType.Circle, stateEffect: true }) {
+                SymbolGlyph($r('sys.symbol.xmark'))
+                  .fontSize(Constants.SIZE_ICON_SMALL)
+                  .fontColor([$r('app.color.text_secondary')])
+              }
+              .width(40)
+              .height(40)
+              .backgroundColor(Color.Transparent)
+              .accessibilityText($r('app.string.compose_remove_attachment', item.filename))
+              .enabled(!this.sending && !this.choosingAttachments && !this.ownerChanged && !this.completed)
+              .onClick(() => { this.removeAttachment(index) })
+            }
+            .width(MailPaneLayout.attachmentWidth(this.paneSize.width))
+            .constraintSize({ minHeight: 64 })
+            .padding({ top: 6, bottom: 6, left: Constants.PADDING_INNER, right: Constants.PADDING_INNER })
+            .backgroundColor($r('app.color.card'))
+            .borderRadius(Constants.RADIUS_SMALL)
+            .margin({ top: 2, bottom: 2 })
+            }, (item: DraftAttachment): string => item.storageName)
+          }
+          .width('100%')
+
+          Row() {
+            SymbolGlyph($r("sys.symbol.paperplane_fill"))
+              .fontSize(20).fontColor([$r("sys.color.icon_on_primary")])
+            Text(this.sending ? $r('app.string.draft_sending') : $r('app.string.draft_send'))
+              .fontSize(13).fontColor($r("sys.color.icon_on_primary")).margin({ left: 4 })
+          }
+          .accessibilityGroup(true)
+          .accessibilityText(this.sending ? $r('app.string.draft_sending') : $r('app.string.draft_send'))
+          .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE, top: 10, bottom: 10 })
+          .backgroundColor($r("app.color.primary")).borderRadius(22)
+          .enabled(!this.sending && !this.choosingAttachments && !this.ownerChanged && !this.completed)
+          .opacity(this.sending || this.choosingAttachments || this.ownerChanged || this.completed ? 0.5 : 1)
+          .onClick(() => { this.requestSend() })
+          .justifyContent(FlexAlign.Center).width("100%")
+          .padding({ top: 12, bottom: 16 })
+
+          Blank().height(20)
+        }
+        .width("100%")
+        .constraintSize({ maxWidth: Constants.CONTENT_MAX_WIDTH })
+        .padding({ left: Constants.PADDING_EDGE, right: Constants.PADDING_EDGE })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width("100%").height("100%")
+      .align(Alignment.TopStart)
+      .padding({ bottom: this.getUIContext().px2vp(this.safeAreaBottomPx) })
+      .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).clip(false)
   }
 
   private async requestSend(): Promise<void> {
@@ -404,6 +440,10 @@ export struct ComposePageContent {
         this.showToastResource($r('app.string.draft_send_unknown'))
       } else if (err instanceof ApiException) {
         this.showToast(err.message)
+      } else if (err instanceof Error && err.message === 'ATTACHMENTS_TOTAL_TOO_LARGE') {
+        this.showToastResource($r('app.string.mailfix_attachment_total_large'))
+      } else if (err instanceof Error && err.message === 'ATTACHMENT_EMPTY') {
+        this.showToastResource($r('app.string.mailfix_attachment_empty'))
       } else {
         this.showToastResource($r('app.string.draft_attachment_restore_failed'))
       }
@@ -517,7 +557,8 @@ export struct ComposePageContent {
       const uris: string[] = await documentPicker.select(options)
       for (let index = 0; index < uris.length; index++) {
         if (this.leaving || !DraftService.isCurrentOwner(this.owner)) { break }
-        const item: DraftAttachment = await DraftAttachmentStore.importUri(uris[index])
+        const item: DraftAttachment = await DraftAttachmentStore.importUri(uris[index],
+          DraftAttachmentStore.MAX_TOTAL_BYTES - DraftAttachmentStore.totalBytes(this.attachments))
         if (this.leaving || !DraftService.isCurrentOwner(this.owner)) {
           DraftAttachmentStore.removeUnused([item], [])
           break
@@ -529,8 +570,10 @@ export struct ComposePageContent {
         }
       }
     } catch (err) {
-      this.showToastResource(err instanceof Error && err.message === 'ATTACHMENT_TOO_LARGE' ?
-        $r('app.string.draft_attachment_too_large') : $r('app.string.draft_attachment_import_failed'))
+      this.showToastResource(err instanceof Error && err.message === 'ATTACHMENT_EMPTY' ?
+        $r('app.string.mailfix_attachment_empty') : (err instanceof Error && err.message === 'ATTACHMENT_TOO_LARGE' ?
+        $r('app.string.draft_attachment_too_large') : (err instanceof Error && err.message === 'ATTACHMENTS_TOTAL_TOO_LARGE' ?
+          $r('app.string.mailfix_attachment_total_large') : $r('app.string.draft_attachment_import_failed'))))
     } finally {
       this.choosingAttachments = false
     }

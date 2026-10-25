@@ -2,6 +2,8 @@
   id: number = 0
   name: string = ''
   email: string = ''
+  senderName: string = ''
+  senderEmail: string = ''
   subject: string = ''
   body: string = ''
   time: string = ''
@@ -26,6 +28,8 @@
     item.id = this.id
     item.name = this.name
     item.email = this.email
+    item.senderName = this.senderName
+    item.senderEmail = this.senderEmail
     item.subject = this.subject
     item.body = this.body
     item.time = this.time
@@ -46,6 +50,14 @@
     item.detailLoaded = this.detailLoaded
     return item
   }
+}
+
+export class MailChange {
+  revision: number = 0
+  scope: string = ''
+  kind: string = ''
+  emailId: number = 0
+  value: boolean = false
 }
 
 export class MailAttachment {

@@ -28,9 +28,26 @@ export async function getWebhookConfiguration(env: WebhookEnv, userId: number, i
   const instance = await managedInstance(env, userId, instanceId)
   const config = await env.DB.prepare(`SELECT instance_id,api_base_url,status,created_at,updated_at
     FROM push_webhook_config WHERE instance_id=?`).bind(instanceId).first<Omit<ConfigurationRow, 'token_hash'>>()
+  const now = Date.now()
+  const health = await env.DB.prepare(`SELECT SUM(CASE WHEN s.status='ACTIVE' AND
+      (s.next_poll_at<=? OR EXISTS(SELECT 1 FROM push_webhook_wake w
+        WHERE w.instance_id=s.instance_id AND s.last_wake_key<>w.wake_id||':'||w.generation))
+      THEN 1 ELSE 0 END) AS pending_sources,
+    MIN(CASE WHEN s.status='ACTIVE' THEN s.next_poll_at END) AS next_retry_at,MAX(s.last_success_at) AS last_success_at,
+    SUM(CASE WHEN s.status='AUTH_REQUIRED' THEN 1 ELSE 0 END) AS auth_required
+    FROM push_poll_source s JOIN push_device d ON d.app_profile_id=s.app_profile_id
+    WHERE s.instance_id=? AND s.expires_at>? AND d.status='ACTIVE' AND d.expires_at>?`)
+    .bind(now, instanceId, now, now).first<{ pending_sources: number | null; next_retry_at: number | null;
+      last_success_at: number | null; auth_required: number | null }>()
+  const wake = await env.DB.prepare(`SELECT COALESCE(NULLIF(first_requested_at,0),requested_at) AS requested_at,
+    next_attempt_at FROM push_webhook_wake WHERE instance_id=?`)
+    .bind(instanceId).first<{ requested_at: number; next_attempt_at: number }>()
   return { instanceId, webhookPath: WEBHOOK_PATH, authorizationHeader: 'Authorization', mode: 'wake_only',
     enabled: instance.status === 'ACTIVE' && config?.status === 'ACTIVE' && config.api_base_url === instance.api_base_url,
-    status: config?.status || 'UNCONFIGURED', createdAt: config?.created_at || null, updatedAt: config?.updated_at || null }
+    status: config?.status || 'UNCONFIGURED', createdAt: config?.created_at || null, updatedAt: config?.updated_at || null,
+    pendingSources: health?.pending_sources ?? 0, authorizationRequired: health?.auth_required ?? 0,
+    lastSuccessAt: health?.last_success_at ?? 0, nextRetryAt: wake?.next_attempt_at ?? health?.next_retry_at ?? 0,
+    waitingSince: wake?.requested_at ?? 0, checkedAt: now }
 }
 
 export async function rotateWebhookConfiguration(env: WebhookEnv, userId: number, instanceId: string) {
@@ -108,14 +125,14 @@ export async function acceptWebhook(request: Request, env: WebhookEnv,
   await rateLimit(env, config.instance_id)
   const now = Date.now()
   const wake = await env.DB.prepare(`INSERT INTO push_webhook_wake
-    (instance_id,wake_id,generation,requested_at,next_attempt_at,lease_id,lease_until)
-    SELECT ?,?,1,?,?,NULL,0 WHERE EXISTS (SELECT 1 FROM push_webhook_config c
+    (instance_id,wake_id,generation,requested_at,next_attempt_at,lease_id,lease_until,first_requested_at)
+    SELECT ?,?,1,?,?,NULL,0,? WHERE EXISTS (SELECT 1 FROM push_webhook_config c
       JOIN mail_instance i ON i.instance_id=c.instance_id WHERE c.instance_id=? AND c.token_hash=?
         AND c.status='ACTIVE' AND i.status='ACTIVE' AND i.api_base_url=c.api_base_url)
     ON CONFLICT(instance_id) DO UPDATE SET generation=push_webhook_wake.generation+1,
       requested_at=MAX(push_webhook_wake.requested_at+1,excluded.requested_at),
       next_attempt_at=MIN(push_webhook_wake.next_attempt_at,excluded.next_attempt_at)
-    RETURNING instance_id`).bind(config.instance_id, crypto.randomUUID(), now, now, config.instance_id, tokenHash).first()
+    RETURNING instance_id`).bind(config.instance_id, crypto.randomUUID(), now, now, now, config.instance_id, tokenHash).first()
   if (!wake) throw new PushError(401, 'Webhook 认证失败')
   // The router can now immediately ACK and use ctx.waitUntil for the bounded
   // polling wake drain. Cron will also retry this durable wake after a crash.

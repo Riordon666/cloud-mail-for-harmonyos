@@ -60,6 +60,8 @@ export class DraftService {
     DraftService.drafts = []
     AppStorage.setOrCreate('draftRevision', 0)
     AppStorage.setOrCreate('draftStorageError', false)
+    AppStorage.setOrCreate('draftRecoveryCount', 0)
+    let recoveryCount: number = 0
     try {
       DraftService.directory = context.filesDir + '/mail-drafts-v2'
       if (!fileIo.accessSync(DraftService.directory)) {
@@ -72,13 +74,16 @@ export class DraftService {
         if (!/^[0-9]+\.json$/.test(names[index])) {
           continue
         }
-        const item: MailDraft = DraftService.parse(fileIo.readTextSync(DraftService.directory + '/' + names[index]))
-        if (names[index] !== item.id.toString() + '.json') {
-          throw new Error('Draft file identity mismatch')
-        }
-        knownIds.push(item.id)
-        if (!item.deleted) {
-          DraftService.drafts.push(item)
+        const fileId: number = Number(names[index].replace('.json', ''))
+        if (Number.isSafeInteger(fileId) && fileId > 0) { knownIds.push(fileId) }
+        try {
+          const item: MailDraft = DraftService.parse(fileIo.readTextSync(DraftService.directory + '/' + names[index]))
+          if (names[index] !== item.id.toString() + '.json') { throw new Error('Draft file identity mismatch') }
+          if (!item.deleted) { DraftService.drafts.push(item) }
+        } catch (err) {
+          // Isolate one unreadable record without deleting it or blocking other owners.
+          // Its filename ID stays reserved, preventing later saves from overwriting it.
+          recoveryCount++
         }
       }
       // Legacy records cannot be attributed to the current login. Preserve them until explicit import.
@@ -86,18 +91,24 @@ export class DraftService {
       const legacy: preferences.Preferences = preferences.getPreferencesSync(context, { name: 'cloud_mail_drafts' })
       const raw: string = legacy.getSync('items', '') as string
       if (raw !== '') {
-        const items: MailDraft[] = JSON.parse(raw) as MailDraft[]
-        for (let index = 0; index < items.length; index++) {
-          if (knownIds.indexOf(items[index].id) < 0) {
-            const item: MailDraft = DraftService.parse(JSON.stringify(items[index]))
-            item.instanceId = ''
-            item.ownerEmail = ''
-            item.senderAccountId = 0
-            item.sendType = ''
-            item.emailId = 0
-            DraftService.drafts.push(item)
+        try {
+          const items: MailDraft[] = JSON.parse(raw) as MailDraft[]
+          if (!Array.isArray(items)) { throw new Error('Invalid legacy draft list') }
+          for (let index = 0; index < items.length; index++) {
+            try {
+              const item: MailDraft = DraftService.parse(JSON.stringify(items[index]))
+              if (knownIds.indexOf(item.id) < 0) {
+                item.instanceId = ''
+                item.ownerEmail = ''
+                item.senderAccountId = 0
+                item.sendType = ''
+                item.emailId = 0
+                DraftService.drafts.push(item)
+                knownIds.push(item.id)
+              }
+            } catch (err) { recoveryCount++ }
           }
-        }
+        } catch (err) { recoveryCount++ }
       }
       DraftService.nextId = Date.now()
       for (let index = 0; index < knownIds.length; index++) {
@@ -109,6 +120,13 @@ export class DraftService {
       AppStorage.set('draftStorageError', true)
       console.error('Draft storage unavailable; original data preserved')
     }
+    AppStorage.set('draftRecoveryCount', recoveryCount)
+  }
+
+  static retryRecovery(context: Context): void {
+    DraftService.flushActiveEditor()
+    DraftService.initialize(context)
+    DraftService.notifyChange()
   }
 
   static captureOwner(): DraftOwner {
@@ -221,6 +239,19 @@ export class DraftService {
     if (!Number.isSafeInteger(value.id) || value.id <= 0 || typeof value.toEmail !== 'string' ||
       typeof value.subject !== 'string' || typeof value.content !== 'string') {
       throw new Error('Invalid draft storage')
+    }
+    for (const text of [value.ccEmail, value.bccEmail, value.time, value.instanceId, value.ownerEmail, value.sendType, value.sendState]) {
+      if (text !== undefined && text !== null && typeof text !== 'string') { throw new Error('Invalid draft text field') }
+    }
+    if (value.attachments !== undefined && value.attachments !== null) {
+      if (!Array.isArray(value.attachments)) { throw new Error('Invalid draft attachments') }
+      for (const attachment of value.attachments) {
+        if (attachment === null || typeof attachment.filename !== 'string' ||
+          typeof attachment.storageName !== 'string' || !/^[0-9]+-[0-9]+\.bin$/.test(attachment.storageName) ||
+          !Number.isSafeInteger(attachment.size) || attachment.size < 0 || typeof attachment.type !== 'string') {
+          throw new Error('Invalid draft attachment')
+        }
+      }
     }
     const item: MailDraft = new MailDraft()
     item.id = value.id

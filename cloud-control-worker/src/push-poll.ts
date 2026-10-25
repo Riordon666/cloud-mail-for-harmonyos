@@ -11,6 +11,12 @@ export interface PollRegistrationContext {
 export interface PollSourceGuard { appProfileId: string; sourceVersion: string; leaseId: string }
 export type PollEnqueue = (event: MailPushEvent, instanceId: string,
   guard: PollSourceGuard) => Promise<{ accepted: boolean }>
+export interface PollBudget { remainingSources: number; remainingMails: number; deadline: number }
+// Two HTTPS calls per source. Leave room under the Free plan's external fetch
+// ceiling for delivery, and bound the per-mail D1 work independently of time.
+export function createPollBudget(deadline = Date.now() + 18000): PollBudget {
+  return { remainingSources: 18, remainingMails: 40, deadline }
+}
 interface PollSource {
   app_profile_id: string; binding_id: number; instance_id: string; platform_user_id: number
   device_id: string; local_user_key: string; local_email: string; base_url: string
@@ -78,11 +84,14 @@ async function decryptToken(key: CryptoKey, source: PollSource): Promise<string>
   } catch { throw new PushError(401, '请重新授权云端代查') }
 }
 
-async function remoteJson(baseUrl: string, path: string, token: string): Promise<Record<string, unknown>> {
+async function remoteJson(baseUrl: string, path: string, token: string,
+  deadline = Number.POSITIVE_INFINITY): Promise<Record<string, unknown>> {
   let response: Response
   try {
+    const timeout = Math.min(5000, deadline - Date.now())
+    if (timeout <= 0) throw new Error('poll_budget_exhausted')
     response = await fetch(safePollBaseUrl(baseUrl) + path, { headers: { Accept: 'application/json', Authorization: token },
-      redirect: 'manual', signal: AbortSignal.timeout(5000) })
+      redirect: 'manual', signal: AbortSignal.timeout(timeout) })
   } catch { throw new PushError(502, '邮箱服务暂时无法代查') }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel()
@@ -101,8 +110,9 @@ async function remoteJson(baseUrl: string, path: string, token: string): Promise
   catch { throw new PushError(502, '邮箱服务代查响应无效') }
 }
 
-async function verifyOwner(context: PollRegistrationContext, token: string): Promise<void> {
-  const user = await remoteJson(context.baseUrl, '/my/loginUserInfo', token)
+async function verifyOwner(context: PollRegistrationContext, token: string,
+  deadline = Number.POSITIVE_INFINITY): Promise<void> {
+  const user = await remoteJson(context.baseUrl, '/my/loginUserInfo', token, deadline)
   let id: string
   try { id = decimalId(user.userId) } catch { throw new PushError(401, '邮箱身份无法验证，请重新登录') }
   if (id !== context.localUserKey || typeof user.email !== 'string' ||
@@ -146,10 +156,11 @@ function parseMail(value: unknown, context: PollRegistrationContext, now: number
     subject: previewText(row.subject || '', 160) }
 }
 
-async function mailList(context: PollRegistrationContext, token: string, cursor?: string): Promise<PollMail[]> {
+async function mailList(context: PollRegistrationContext, token: string, cursor?: string,
+  deadline = Number.POSITIVE_INFINITY): Promise<PollMail[]> {
   const path = '/email/list?type=0&accountId=0&allReceive=1&full=0&size=' + (cursor === undefined ? '1' : '20') +
     '&timeSort=' + (cursor === undefined ? '0' : '1') + (cursor === undefined ? '' : '&emailId=' + cursor)
-  const result = await remoteJson(context.baseUrl, path, token)
+  const result = await remoteJson(context.baseUrl, path, token, deadline)
   if (!Array.isArray(result.list) || result.list.length > (cursor === undefined ? 1 : 20)) {
     throw new PushError(422, '邮箱服务未返回有效摘要列表')
   }
@@ -215,7 +226,7 @@ export async function preparePollRegistration(env: PollEnv, context: PollRegistr
     ON CONFLICT(app_profile_id) DO UPDATE SET encrypted_token=excluded.encrypted_token,
       token_hash=excluded.token_hash,source_version=excluded.source_version,status='ACTIVE',expires_at=excluded.expires_at,
       next_poll_at=MIN(push_poll_source.next_poll_at,excluded.next_poll_at),lease_id=NULL,lease_until=0,failures=0,
-      updated_at=excluded.updated_at
+      updated_at=excluded.updated_at,last_error_code=''
     WHERE push_poll_source.source_version=?`)
     .bind(context.appProfileId, context.bindingId, context.instanceId, context.platformUserId, context.deviceId,
       context.localUserKey, context.localEmail.toLowerCase(), context.baseUrl, encrypted, tokenHash, version, cursor,
@@ -266,19 +277,24 @@ async function observedTime(env: PollEnv, source: PollSource, mail: PollMail): P
 }
 
 async function pollOne(env: PollEnv, source: PollSource, key: CryptoKey, enqueue: PollEnqueue,
-  wakeKey = ''): Promise<void> {
+  wakeKey = '', budget: PollBudget = createPollBudget()): Promise<void> {
   let failed = false
   let authRequired = false
   let completed = false
+  let succeeded = false
+  let errorCode = ''
   try {
     const token = await decryptToken(key, source)
     const context = sourceContext(source)
     if (!await stillCurrent(env, source)) return
-    await verifyOwner(context, token)
+    await verifyOwner(context, token, budget.deadline)
     if (!await stillCurrent(env, source)) return
-    const mails = await mailList(context, token, source.cursor_email_id)
+    const mails = await mailList(context, token, source.cursor_email_id, budget.deadline)
+    succeeded = true
     let pending = false
     for (const mail of mails) {
+      if (budget.remainingMails <= 0 || Date.now() >= budget.deadline) { pending = true; break }
+      budget.remainingMails--
       if (!await stillCurrent(env, source)) return
       // A SAVING row may turn into RECEIVE later. Never jump over it, even if
       // later IDs are ready; this preserves an exactly resumable ascending scan.
@@ -304,21 +320,26 @@ async function pollOne(env: PollEnv, source: PollSource, key: CryptoKey, enqueue
   } catch (error) {
     failed = true
     authRequired = error instanceof PushError && (error.status === 401 || error.status === 403)
+    errorCode = authRequired ? 'AUTH_REQUIRED' : error instanceof PushError && error.status === 422 ?
+      'INVALID_RESPONSE' : 'TEMPORARY_FAILURE'
   } finally {
     const now = Date.now()
     const delay = failed ? Math.min(900000, 60000 * 2 ** Math.min(source.failures + 1, 4)) :
       wakeKey && !completed ? 5000 : 60000
     await env.DB.prepare(`UPDATE push_poll_source SET status=?,encrypted_token=CASE WHEN ?=1 THEN '' ELSE encrypted_token END,
       token_hash=CASE WHEN ?=1 THEN '' ELSE token_hash END,lease_id=NULL,lease_until=0,next_poll_at=?,
-      failures=?,updated_at=?,last_wake_key=CASE WHEN ?=1 THEN ? ELSE last_wake_key END
+      failures=?,updated_at=?,last_wake_key=CASE WHEN ?=1 THEN ? ELSE last_wake_key END,
+      last_success_at=CASE WHEN ?=1 THEN ? ELSE last_success_at END,last_error_code=?
       WHERE app_profile_id=? AND source_version=? AND lease_id=?`)
       .bind(authRequired ? 'AUTH_REQUIRED' : 'ACTIVE', authRequired ? 1 : 0, authRequired ? 1 : 0,
         now + delay, failed ? source.failures + 1 : 0, now, completed && wakeKey ? 1 : 0, wakeKey,
+        succeeded && !failed ? 1 : 0, now, errorCode,
         source.app_profile_id, source.source_version, source.lease_id).run()
   }
 }
 
-export async function pollMailboxes(env: PollEnv, enqueue: PollEnqueue): Promise<void> {
+export async function pollMailboxes(env: PollEnv, enqueue: PollEnqueue,
+  budget: PollBudget = createPollBudget()): Promise<void> {
   if (!env.PUSH_POLL_KEY) return
   const key = await encryptionKey(env)
   const now = Date.now()
@@ -335,21 +356,24 @@ export async function pollMailboxes(env: PollEnv, enqueue: PollEnqueue): Promise
     env.DB.prepare(`DELETE FROM push_poll_seen WHERE rowid IN
       (SELECT rowid FROM push_poll_seen WHERE expires_at<=? ORDER BY expires_at LIMIT 100)`).bind(now)
   ])
-  const due = await env.DB.prepare(`SELECT app_profile_id FROM push_poll_source s WHERE status='ACTIVE'
-    AND next_poll_at<=? AND lease_until<=? AND expires_at>? AND ${SOURCE_VALID}
-    ORDER BY next_poll_at,app_profile_id LIMIT 10`).bind(now, now, now, now).all<{ app_profile_id: string }>()
-  // At most two scopes in flight, two bounded HTTPS calls per scope. No mailbox
-  // tokens, remote response bodies, sender/subject or arbitrary errors are logged.
-  for (let index = 0; index < due.results.length; index += 2) {
-    if (Date.now() - now > 20000) break
-    await Promise.all(due.results.slice(index, index + 2).map(async item => {
+  // Refill small batches within one shared deadline instead of stopping after
+  // one fixed ten-row snapshot. Oldest due sources retain priority across ticks.
+  while (budget.remainingSources > 0 && budget.remainingMails > 0 && Date.now() < budget.deadline) {
+    const dueAt = Date.now()
+    const due = await env.DB.prepare(`SELECT app_profile_id FROM push_poll_source s WHERE status='ACTIVE'
+      AND next_poll_at<=? AND lease_until<=? AND expires_at>? AND ${SOURCE_VALID}
+      ORDER BY next_poll_at,app_profile_id LIMIT ?`)
+      .bind(dueAt, dueAt, dueAt, dueAt, Math.min(2, budget.remainingSources)).all<{ app_profile_id: string }>()
+    if (due.results.length === 0) break
+    budget.remainingSources -= due.results.length
+    await Promise.all(due.results.map(async item => {
       const claimedAt = Date.now()
       const source = await env.DB.prepare(`UPDATE push_poll_source AS s SET lease_id=?,lease_until=?
         WHERE app_profile_id=? AND status='ACTIVE' AND next_poll_at<=? AND lease_until<=? AND expires_at>?
           AND ${SOURCE_VALID} RETURNING *`)
         .bind(crypto.randomUUID(), claimedAt + 45000, item.app_profile_id, claimedAt, claimedAt, claimedAt, claimedAt)
         .first<PollSource>()
-      if (source) await pollOne(env, source, key, enqueue)
+      if (source) await pollOne(env, source, key, enqueue, '', budget)
     }))
   }
 }
@@ -377,7 +401,8 @@ async function claimWakeSlice(env: PollEnv, instanceId: string, now: number): Pr
  * Immediate callers pass the authenticated instanceId; cron omits it to resume
  * durable leftovers. The enqueue callback must enforce PollSourceGuard atomically.
  */
-export async function pollMailboxWakes(env: PollEnv, enqueue: PollEnqueue, instanceId?: string): Promise<void> {
+export async function pollMailboxWakes(env: PollEnv, enqueue: PollEnqueue, instanceId?: string,
+  budget: PollBudget = createPollBudget()): Promise<void> {
   if (!env.PUSH_POLL_KEY) return
   if (instanceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(instanceId)) {
     throw new PushError(400, '推送实例标识无效')
@@ -390,9 +415,9 @@ export async function pollMailboxWakes(env: PollEnv, enqueue: PollEnqueue, insta
     WHERE w.next_attempt_at<=? AND w.lease_until<=? AND (? IS NULL OR w.instance_id=?)
     ORDER BY w.next_attempt_at,w.requested_at LIMIT 10`)
     .bind(started, started, instanceId ?? null, instanceId ?? null).all<{ instance_id: string }>()
-  let budget = 10
-  for (const item of wakes.results) {
-    if (budget === 0 || Date.now() - started > 20000) break
+  for (let wakeIndex = 0; wakeIndex < wakes.results.length; wakeIndex++) {
+    const item = wakes.results[wakeIndex]
+    if (budget.remainingSources <= 0 || budget.remainingMails <= 0 || Date.now() >= budget.deadline) break
     const now = Date.now()
     const wake = await env.DB.prepare(`UPDATE push_webhook_wake SET lease_id=?,lease_until=?
       WHERE instance_id=? AND next_attempt_at<=? AND lease_until<=? AND ${WAKE_CONFIG_VALID} RETURNING *`)
@@ -405,15 +430,17 @@ export async function pollMailboxWakes(env: PollEnv, enqueue: PollEnqueue, insta
         continue
       }
       const wakeKey = wake.wake_id + ':' + wake.generation
+      const slice = Math.min(budget.remainingSources,
+        Math.max(2, Math.floor(budget.remainingSources / (wakes.results.length - wakeIndex))))
       const sources = await env.DB.prepare(`SELECT s.app_profile_id FROM push_poll_source s
         WHERE s.instance_id=? AND s.last_wake_key<>? AND s.status='ACTIVE'
           AND (s.failures=0 OR s.next_poll_at<=?) AND s.lease_until<=? AND s.expires_at>? AND ${SOURCE_VALID}
         ORDER BY s.next_poll_at,s.app_profile_id LIMIT ?`)
-        .bind(wake.instance_id, wakeKey, now, now, now, now, budget).all<{ app_profile_id: string }>()
+        .bind(wake.instance_id, wakeKey, now, now, now, now, slice).all<{ app_profile_id: string }>()
       for (let index = 0; index < sources.results.length; index += 2) {
-        if (Date.now() - started > 20000) break
+        if (budget.remainingMails <= 0 || Date.now() >= budget.deadline) break
         const batch = sources.results.slice(index, index + 2)
-        budget -= batch.length
+        budget.remainingSources -= batch.length
         await Promise.all(batch.map(async candidate => {
           const claimedAt = Date.now()
           const source = await env.DB.prepare(`UPDATE push_poll_source AS s SET lease_id=?,lease_until=?
@@ -427,7 +454,7 @@ export async function pollMailboxWakes(env: PollEnv, enqueue: PollEnqueue, insta
             .bind('wake:' + crypto.randomUUID(), claimedAt + 45000, candidate.app_profile_id, wakeKey,
               claimedAt, claimedAt, claimedAt, claimedAt, wake.wake_id, wake.generation, wake.lease_id, claimedAt)
             .first<PollSource>()
-          if (source) await pollOne(env, source, key, enqueue, wakeKey)
+          if (source) await pollOne(env, source, key, enqueue, wakeKey, budget)
         }))
       }
       const remainingAt = Date.now()
