@@ -715,12 +715,12 @@ export struct DetailPageContent {
       if (destinations.length === 0 || !this.isOriginalSession() || task.isCancelled()) {
         return
       }
-      const file: fileIo.File = fileIo.openSync(destinations[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)
+      const file: fileIo.File = await fileIo.open(destinations[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)
       try {
         await fileIo.copyFile(tempPath, file.fd)
         await fileIo.fsync(file.fd)
       } finally {
-        fileIo.closeSync(file)
+        await fileIo.close(file)
       }
       this.showToast('附件已保存')
     } catch (err) {
